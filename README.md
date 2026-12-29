@@ -1,207 +1,145 @@
-# ☁️ SkyBox
+# SkyBox
 
-![Version](https://img.shields.io/badge/Version-2.0-blue)
-![Platform](https://img.shields.io/badge/Platform-Linux-green)
-![Shell](https://img.shields.io/badge/Shell-Bash-orange)
-![Debian](https://img.shields.io/badge/Debian-Supported-red)
-![Ubuntu](https://img.shields.io/badge/Ubuntu-Supported-orange)
+基于 **sing-box + Caddy + SkyVault Drive** 的一键部署与管理脚本。
 
-SkyVault Website Manager — 高级交互式 HTTPS 网站管理脚本。
+支持在 Debian / Ubuntu VPS 上部署 VLESS-REALITY 和 Shadowsocks 节点，并使用自行部署的 SkyVault Drive 静态网站作为 REALITY 的 TLS 握手目标。
 
-基于 Bash 开发，提供中文交互式管理菜单，支持 Nginx 网站部署、SSL 证书申请、自动续签、配置备份、异常回滚及网站管理。
+通过简单的中文菜单完成安装、网站更新、节点信息查看和服务管理。
 
----
+## 功能特点
 
-## ✨ 功能特点
+- **VLESS-REALITY**：支持 VLESS + REALITY + Vision。
+- **Shadowsocks**：支持 Shadowsocks 2022 加密协议。
+- **SkyVault Drive**：自动从 GitHub 拉取并部署静态网站。
+- **Caddy**：在本机提供 HTTPS 网站，作为 REALITY 握手目标。
+- **HTTPS 证书**：使用 Certbot 申请 Let's Encrypt 证书。
+- **自动续订**：通过 Certbot 定时任务续订证书。
+- **节点分享**：生成 VLESS 和 Shadowsocks 客户端连接链接。
+- **中文管理菜单**：支持服务状态、日志查看和重启。
+- **快捷命令**：安装完成后使用 `sudo sk` 打开管理菜单。
 
-- ✅ 中文彩色交互式管理菜单
-- ✅ 按需安装系统依赖
-- ✅ 自动安装及检测 Nginx
-- ✅ 自动安装及启动 cron
-- ✅ 自动安装 acme.sh
-- ✅ Let's Encrypt ECC SSL 证书
-- ✅ HTTP 自动跳转 HTTPS
-- ✅ SSL 证书自动续签任务检查
-- ✅ 域名 DNS 解析检测
-- ✅ 网站端口占用检测
-- ✅ HTTP Webroot 验证目录检测
-- ✅ HTTPS 网站访问检测
-- ✅ SSL 证书有效期检测
-- ✅ SSL 证书与私钥匹配检测
-- ✅ Nginx 配置语法检查
-- ✅ 网站部署前自动备份
-- ✅ 部署异常自动回滚
-- ✅ 手动备份网站配置
-- ✅ 防止多个脚本实例同时运行
-- ✅ 安全移除本站点
-- ✅ 支持快捷命令管理
-
----
-
-## 🖥️ 系统要求
+## 系统要求
 
 | 项目 | 要求 |
-|------|------|
+|---|---|
 | 操作系统 | Debian / Ubuntu |
-| 用户权限 | root |
-| 服务管理 | systemd |
-| 脚本环境 | Bash |
-| 软件包管理 | APT |
-| 网络环境 | 可正常访问 GitHub 和证书服务 |
-| 网站端口 | TCP 80、443 |
-| 域名 | 已解析到服务器的有效域名 |
+| 系统管理 | systemd |
+| VPS | 具有公网 IPv4 |
+| 域名 | 已解析到 VPS |
+| DNS | 推荐 Cloudflare DNS only |
+| 权限 | root 或 sudo |
+| 网络 | 能够访问 GitHub 和软件安装源 |
 
-> 建议使用干净的 Debian 或 Ubuntu 系统部署。
->
-> 如果服务器已经运行其他网站，请提前备份相关配置。
+建议在全新 VPS 上安装，避免与现有网站或代理服务发生端口冲突。
 
----
+## 一键安装
 
-## 🚀 一键安装并运行
-
-使用 root 用户执行以下命令：
+连接 VPS 后，执行：
 
 ```bash
-curl -fsSL --retry 3 https://raw.githubusercontent.com/zaojiapaiwuhao/skybox/main/skybox.sh \
-  -o /root/skybox.sh.new && \
-  bash -n /root/skybox.sh.new && \
-  chmod 700 /root/skybox.sh.new && \
-  mv -f /root/skybox.sh.new /root/skybox.sh && \
-  ln -sfn /root/skybox.sh /usr/local/bin/sk && \
-  /root/skybox.sh
+curl -fsSL https://raw.githubusercontent.com/zaojiapaiwuhao/skybox/main/skyvault-drive.sh -o /tmp/skyvault-drive.sh && sudo bash /tmp/skyvault-drive.sh
 ```
 
-> 执行前请确认信任本仓库中的脚本内容。
->
-> 如果服务器已有同名脚本或 sk 快捷命令，请先做好备份。
+运行后，按照中文菜单提示操作。
 
----
+首次安装选择：
 
-## 📦 分步安装
+**1）首次安装网站 + HTTPS + VLESS-REALITY + SS**
 
-### 1. 安装基础下载工具
+输入自己的域名，脚本将尝试完成依赖安装、网站部署、证书申请和节点配置。
+
+## 管理菜单
+
+| 选项 | 功能 |
+|---|---|
+| 1 | 首次安装网站 + HTTPS + VLESS-REALITY + SS |
+| 2 | 更新 SkyVault Drive 网站 |
+| 3 | 查看节点分享链接 |
+| 4 | 查看服务状态 |
+| 5 | 查看运行日志 |
+| 6 | 重启 Caddy 和 sing-box |
+| 7 | 删除本脚本配置，保留证书和软件包 |
+| 0 | 退出 |
+
+安装成功后，可以使用：
 
 ```bash
-apt-get update
-apt-get install -y curl ca-certificates
+sudo sk
 ```
 
-### 2. 下载脚本
+重新进入管理菜单。
+
+## 网络端口
+
+| 端口 | 协议 | 用途 |
+|---|---|---|
+| 80 | TCP | HTTPS 证书申请与续订 |
+| 443 | TCP | VLESS-REALITY |
+| 8388 | TCP / UDP | Shadowsocks |
+| 8443 | TCP（仅本机） | Caddy HTTPS 握手目标 |
+
+8443 端口只监听 `127.0.0.1`，无需在 VPS 防火墙中对公网开放。
+
+## Cloudflare DNS 设置
+
+在 Cloudflare DNS 管理页面添加 A 记录：
+
+- **名称**：你准备使用的子域名
+- **IPv4 地址**：VPS 公网 IPv4
+- **代理状态**：DNS only（灰色云朵）
+
+普通 Cloudflare CDN 代理不能直接转发本项目使用的 VLESS-REALITY TCP 连接。
+
+## 工作原理
+
+SkyBox 使用以下组件：
+
+1. **sing-box** 对外提供 VLESS-REALITY 和 Shadowsocks 服务。
+2. **Caddy** 在本机运行 SkyVault Drive HTTPS 网站。
+3. **REALITY** 将需要转发的 TLS 握手连接交给本机 Caddy。
+4. **Certbot** 通过 HTTP-01 验证申请和续订网站证书。
+
+SkyVault Drive 网站主要用于 REALITY 握手，不需要作为普通公网网站使用。
+
+## 更新管理脚本
+
+当 GitHub 仓库中的脚本更新后，可以执行：
 
 ```bash
-curl -fsSL --retry 3 https://raw.githubusercontent.com/zaojiapaiwuhao/skybox/main/skybox.sh -o /root/skybox.sh
+curl -fsSL https://raw.githubusercontent.com/zaojiapaiwuhao/skybox/main/skyvault-drive.sh -o /tmp/skyvault-drive.sh && sudo install -m 700 /tmp/skyvault-drive.sh /usr/local/bin/sk
 ```
 
-### 3. 检查脚本语法
+之后执行：
 
 ```bash
-bash -n /root/skybox.sh
+sudo sk
 ```
 
-### 4. 设置执行权限
+即可使用新版管理菜单。
 
-```bash
-chmod 700 /root/skybox.sh
-```
+## 注意事项
 
-### 5. 创建快捷命令
+1. 安装前确认域名解析正确。
+2. 确保 VPS 防火墙和云服务商安全组允许所需端口。
+3. 请勿公开 REALITY 私钥、UUID、Shadowsocks 密码等连接凭据。
+4. 不建议在已经运行其他 Caddy 或 sing-box 服务的 VPS 上直接初始化。
+5. 当前脚本已经过 Bash 语法检查，但尚未完成真实 VPS 环境下的端到端验证。
+6. 安装成功不代表节点已经通过实际客户端连接测试，请进一步检查 REALITY 握手和 Shadowsocks 连接。
 
-```bash
-ln -sfn /root/skybox.sh /usr/local/bin/sk
-```
+## 项目地址
 
-### 6. 运行脚本
+GitHub：
 
-```bash
-/root/skybox.sh
-```
+https://github.com/zaojiapaiwuhao/skybox
 
----
+## 免责声明
 
-## ⚡ 快捷命令
+本项目用于网络技术学习、个人服务器管理及合法的加密通信。
 
-完成安装后，直接在终端输入：
+使用者应遵守所在地法律法规及云服务提供商的服务条款。
 
-```bash
-sk
-```
+本项目按现状提供，不保证适用于所有系统环境和网络条件。
 
-即可打开交互式管理菜单。
+## License
 
-也可以使用完整路径运行：
-
-```bash
-bash /root/skybox.sh
-```
-
----
-
-## 🔄 更新脚本
-
-从 GitHub 下载最新代码，并在更新前备份原脚本。
-
-```bash
-curl -fsSL --retry 3 https://raw.githubusercontent.com/zaojiapaiwuhao/skybox/main/skybox.sh \
-  -o /root/skybox.sh.new && \
-  bash -n /root/skybox.sh.new && \
-  cp -p /root/skybox.sh "/root/skybox.sh.bak.$(date +%Y%m%d-%H%M%S)" && \
-  chmod 700 /root/skybox.sh.new && \
-  mv -f /root/skybox.sh.new /root/skybox.sh && \
-  ln -sfn /root/skybox.sh /usr/local/bin/sk && \
-  /root/skybox.sh
-```
-
-更新脚本文件不会主动删除现有网站及 SSL 证书。
-
----
-
-## 📋 管理菜单
-
-```text
-==================================================
-         SkyVault Website Manager v2.0
-==================================================
-
- 当前域名：尚未部署
- Nginx：未安装
- cron：未运行或未安装
-
---------------------------------------------------
-
- 1) 检查 / 修复网站依赖
- 2) 安装 / 检查 acme.sh
- 3) 部署 / 更新 SkyVault HTTPS 网站
- 4) 查看网站及证书状态
- 5) 检查 / 修复自动续签任务
- 6) 手动检查证书续签
- 7) 查看服务日志
- 8) 手动备份网站配置
- 9) 检查并重载 Nginx
- 10) 安全移除本站点
-
- 0) 退出
-
-==================================================
-```
-
----
-
-## 📖 首次部署教程
-
-### 第一步：准备域名
-
-在 DNS 服务商中添加域名解析记录。
-
-例如：
-
-| 类型 | 主机记录 | 记录值 |
-|------|----------|--------|
-| A | drive | 服务器公网 IPv4 |
-
-示例域名：
-
-```text
-drive.example.com
-```
-
-如果设置了 AAAA 记录，请确保服务器的
+目前尚未指定开源许可证。
