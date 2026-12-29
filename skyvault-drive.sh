@@ -145,7 +145,7 @@ EOF
   jq -n --arg domain "$domain" --arg uuid "$uuid" --arg priv "$priv" --arg sid "$sid" --arg sskey "$SS_KEY" --arg method "$SS_METHOD" --argjson ssport "$SS_PORT" '{log:{level:"warn"},inbounds:[{type:"vless",tag:"vless-reality",listen:"0.0.0.0",listen_port:443,users:[{uuid:$uuid,flow:"xtls-rprx-vision"}],tls:{enabled:true,server_name:$domain,reality:{enabled:true,handshake:{server:"127.0.0.1",server_port:8443},private_key:$priv,short_id:[$sid]}}},{type:"shadowsocks",tag:"ss",listen:"0.0.0.0",listen_port:$ssport,method:$method,password:$sskey}],outbounds:[{type:"direct",tag:"direct"}]}' > "$SB_CONFIG"
   chmod 600 "$SB_CONFIG"
   sing-box check -c "$SB_CONFIG"
-  printf 'DOMAIN=%q\nUUID=%q\nPUBLIC_KEY=%q\nSHORT_ID=%q\nSS_KEY=%q\nSS_METHOD=%q\nSS_PORT=%q\n' "$domain" "$uuid" "$pub" "$sid" "$SS_KEY" "$SS_METHOD" "$SS_PORT" > "$STATE"
+  printf 'DOMAIN=%q\nUUID=%q\nPUBLIC_KEY=%q\nSHORT_ID=%q\nSS_KEY=%q\nSS_METHOD=%q\nSS_PORT=%q\nREALITY_SNI=%q\n' "$domain" "$uuid" "$pub" "$sid" "$SS_KEY" "$SS_METHOD" "$SS_PORT" "$domain" > "$STATE"
   chmod 600 "$STATE"
   systemctl enable --now caddy
   systemctl restart caddy
@@ -158,12 +158,63 @@ EOF
   install_shortcut
   show_links
 }
+change_reality_sni(){
+  [[ -f "$STATE" && -f "$SB_CONFIG" ]] || { echo '尚未部署 REALITY 节点'; return; }
+  source "$STATE"
+  local current="${REALITY_SNI:-$DOMAIN}" new cert="/etc/letsencrypt/live/$DOMAIN/fullchain.pem"
+  local temp backup
+  echo "当前 SNI：$current"
+  read -r -p '请输入新的 SNI 域名（留空取消）: ' new
+  [[ -n "$new" ]] || return 0
+  valid_domain "$new" || { echo '域名格式不正确'; return 1; }
+  [[ -s "$cert" ]] || { echo '找不到网站证书'; return 1; }
+  if ! openssl x509 -in "$cert" -noout -checkhost "$new" | grep -q 'does match certificate'; then
+    echo '新 SNI 不在当前网站证书的有效域名中。请先为该域名部署有效证书。'; return 1
+  fi
+  if ! echo | openssl s_client -connect 127.0.0.1:8443 -servername "$new" -verify_hostname "$new" -verify_return_error 2>/dev/null | grep -q 'Verify return code: 0 (ok)'; then
+    echo '本机 Caddy 未能通过新 SNI 的 HTTPS 证书验证，拒绝修改。'; return 1
+  fi
+  ask_yes "将 REALITY SNI 从 $current 改为 $new？客户端链接将变化" || return
+  temp="$(mktemp)"; backup="$(mktemp)"
+  cp -a "$SB_CONFIG" "$backup"
+  jq --arg sni "$new" '(.inbounds[] | select(.type=="vless") | .tls.server_name) = $sni' "$SB_CONFIG" > "$temp"
+  chmod 600 "$temp"
+  if ! sing-box check -c "$temp"; then rm -f "$temp" "$backup"; echo '配置校验失败，未修改'; return 1; fi
+  cp "$temp" "$SB_CONFIG"
+  if ! systemctl restart sing-box || ! systemctl is-active --quiet sing-box; then
+    cp "$backup" "$SB_CONFIG"; systemctl restart sing-box || true
+    rm -f "$temp" "$backup"; echo '启动失败，已恢复原配置'; return 1
+  fi
+  printf 'REALITY_SNI=%q\n' "$new" >> "$STATE"
+  chmod 600 "$STATE"
+  rm -f "$temp" "$backup"
+  echo 'SNI 修改成功。请重新导入下面的新链接：'
+  show_links
+}
+reality_menu(){
+  while true; do
+    echo; echo '===== VLESS-REALITY 管理 ====='
+    echo '1) 查看 REALITY 当前 SNI'
+    echo '2) 修改 SNI（验证网站 HTTPS 证书后更新）'
+    echo '3) 查看分享链接'
+    echo '0) 返回主菜单'
+    local choice
+    read -r -p '请选择: ' choice
+    case "$choice" in
+      1) if [[ -f "$STATE" ]]; then source "$STATE"; echo "当前 SNI：${REALITY_SNI:-$DOMAIN}"; else echo '未安装'; fi ;;
+      2) change_reality_sni || true ;;
+      3) show_links ;;
+      0) return ;;
+      *) echo '无效选择' ;;
+    esac
+  done
+}
 show_links(){
   [[ -f "$STATE" ]] || { echo '尚未完成初始化'; return; }
   source "$STATE"
   local host vless ss
   host="$DOMAIN"
-  vless="vless://${UUID}@${host}:443?encryption=none&security=reality&sni=${DOMAIN}&fp=chrome&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&type=tcp&flow=xtls-rprx-vision#SkyVault-Reality"
+  vless="vless://${UUID}@${host}:443?encryption=none&security=reality&sni=${REALITY_SNI:-$DOMAIN}&fp=chrome&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&type=tcp&flow=xtls-rprx-vision#SkyVault-Reality"
   ss="ss://$(printf '%s:%s' "${SS_METHOD:-2022-blake3-aes-256-gcm}" "$SS_KEY" | base64 -w0)@${host}:${SS_PORT:-8388}#SkyVault-SS"
   echo; echo 'VLESS-REALITY 分享链接：'; echo "$vless"
   echo; echo 'Shadowsocks 分享链接：'; echo "$ss"
@@ -216,6 +267,7 @@ while true; do
   echo '5) 查看日志'
   echo '6) 重启 Caddy 和 sing-box'
   echo '7) 完全卸载（网站 + 节点 + 证书 + 软件）'
+  echo '8) VLESS-REALITY 管理（查看 / 修改 SNI）'
   echo '0) 退出'
   read -r -p '请选择: ' choice || exit 0
   case "$choice" in
@@ -226,6 +278,7 @@ while true; do
     5) logs; pause;;
     6) systemctl restart caddy sing-box; pause;;
     7) remove_all; pause;;
+    8) reality_menu;;
     0) exit 0;;
     *) echo '无效选择';;
   esac
