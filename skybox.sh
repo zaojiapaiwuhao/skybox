@@ -1,18 +1,26 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 # ==========================================================
-# SkyVault Drive + sing-box 高级交互式管理脚本
+# SkyVault Website Manager v2.0
+# Debian / Ubuntu
 #
-# 设计逻辑：
-# - 启动脚本时，只安装最基础依赖，不碰 Nginx
-# - 选择 1/2 时，只处理 sing-box / Shadowsocks
-# - 只有选择 3 部署伪装网站时，才安装/修复 Nginx 环境
-# - sing-box 从 GitHub Release 拉取安装
-# - Nginx 监听 80，用于 acme.sh webroot 续签
-# - Nginx 监听 127.0.0.1:8443 ssl，用于 Reality 自偷
-# - VLESS-REALITY 监听公网 443
-# - 兼容 sing-box 1.13+，不再使用 legacy inbound fields
+# 功能：
+# 1. 按需安装网站依赖
+# 2. 自动安装并启动 cron
+# 3. Nginx 网站部署
+# 4. Let's Encrypt ECC 证书
+# 5. acme.sh 自动续签检查
+# 6. 配置备份及失败回滚
+# 7. 证书有效期检查
+# 8. 安全卸载本站点
+# 9. 保留其他 Nginx 网站
+# 10. 防止重复运行
 # ==========================================================
+
+set -uo pipefail
+umask 077
+
+VERSION="2.0"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -21,843 +29,921 @@ BLUE='\033[0;36m'
 PURPLE='\033[0;35m'
 NC='\033[0m'
 
-CONFIG_DIR="/etc/sing-box"
-CONFIG_FILE="/etc/sing-box/config.json"
-ENV_FILE="/etc/sing-box/script_env.sh"
+APP_DIR="/etc/skyvault-web"
+STATE_FILE="$APP_DIR/state.json"
 
 WEB_ROOT="/var/www/skyvault-drive"
+
 NGINX_SITE="/etc/nginx/sites-available/skyvault"
 NGINX_LINK="/etc/nginx/sites-enabled/skyvault"
 
-SCRIPT_PATH="$(realpath "$0" 2>/dev/null || echo "$0")"
+SSL_ROOT="/etc/nginx/ssl/skyvault-web"
+
+BACKUP_DIR="/var/backups/skyvault-web"
+
+ACME_HOME="/root/.acme.sh"
+ACME_BIN="$ACME_HOME/acme.sh"
+
+LOCK_FILE="/run/lock/skyvault-web.lock"
+
+WORK_DIR=""
+TX_DIR=""
+TX_ACTIVE=0
 
 # ==========================================================
-# root 检查
+# 输出函数
 # ==========================================================
-if [ "$EUID" -ne 0 ]; then
-    echo -e "${RED}错误：请以 root 用户运行此脚本！${NC}"
-    exit 1
-fi
 
-# ==========================================================
-# 通用函数
-# ==========================================================
+info() {
+    printf '%b[信息]%b %s\n' "$BLUE" "$NC" "$*"
+}
+
+success() {
+    printf '%b[成功]%b %s\n' "$GREEN" "$NC" "$*"
+}
+
+warn() {
+    printf '%b[警告]%b %s\n' "$YELLOW" "$NC" "$*"
+}
+
+error() {
+    printf '%b[错误]%b %s\n' "$RED" "$NC" "$*" >&2
+}
+
 pause() {
-    read -p "按回车键返回..."
+    local unused
+    read -r -p "按回车键返回主菜单..." unused || exit 0
 }
 
-safe_var_name() {
-    echo "$1" | sed 's/[^a-zA-Z0-9_]/_/g'
+confirm() {
+    local answer
+
+    read -r -p "\$1 [y/N]: " answer || return 1
+
+    [[ "$answer" == "y" || "$answer" == "Y" ]]
 }
+
+# ==========================================================
+# 系统检查
+# ==========================================================
+
+check_system() {
+    if [[ "$EUID" -ne 0 ]]; then
+        error "请使用 root 用户运行。"
+        exit 1
+    fi
+
+    if ! command -v apt-get >/dev/null 2>&1; then
+        error "当前版本仅支持 Debian / Ubuntu 系列系统。"
+        exit 1
+    fi
+
+    if ! command -v systemctl >/dev/null 2>&1; then
+        error "当前系统缺少 systemd。"
+        exit 1
+    fi
+
+    if [[ ! -d /run/systemd/system ]]; then
+        error "当前环境未运行 systemd。"
+        exit 1
+    fi
+}
+
+# ==========================================================
+# 依赖管理
+# ==========================================================
+
+install_packages() {
+    local packages=("$@")
+
+    info "正在更新软件包索引..."
+
+    if ! apt-get update; then
+        error "APT 软件源更新失败。"
+        return 1
+    fi
+
+    info "安装依赖：${packages[*]}"
+
+    if ! DEBIAN_FRONTEND=noninteractive \
+        apt-get install -y "${packages[@]}"; then
+
+        error "软件包安装失败。"
+        return 1
+    fi
+
+    return 0
+}
+
+init_base() {
+    local packages=()
+
+    command -v jq >/dev/null 2>&1 ||
+        packages+=(jq)
+
+    command -v curl >/dev/null 2>&1 ||
+        packages+=(curl)
+
+    command -v openssl >/dev/null 2>&1 ||
+        packages+=(openssl)
+
+    command -v flock >/dev/null 2>&1 ||
+        packages+=(util-linux)
+
+    command -v ss >/dev/null 2>&1 ||
+        packages+=(iproute2)
+
+    if [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
+        packages+=(ca-certificates)
+    fi
+
+    if (( ${#packages[@]} > 0 )); then
+        install_packages "${packages[@]}" || return 1
+    fi
+
+    mkdir -p \
+        "$APP_DIR" \
+        "$BACKUP_DIR" \
+        /run/lock || return 1
+
+    chmod 700 "$APP_DIR" "$BACKUP_DIR" || return 1
+
+    exec 200>"$LOCK_FILE"
+
+    if ! flock -n 200; then
+        error "已有另一个脚本实例正在运行。"
+        return 1
+    fi
+
+    WORK_DIR=$(mktemp -d /tmp/skyvault-web.XXXXXXXX) ||
+        return 1
+
+    if [[ ! -e "$STATE_FILE" ]]; then
+        printf '{}\n' > "$STATE_FILE" || return 1
+    fi
+
+    if [[ -L "$STATE_FILE" ]]; then
+        error "状态文件不能为符号链接。"
+        return 1
+    fi
+
+    if ! jq -e 'type == "object"' \
+        "$STATE_FILE" >/dev/null 2>&1; then
+
+        error "状态文件损坏，已停止操作，避免覆盖原数据。"
+        return 1
+    fi
+
+    chmod 600 "$STATE_FILE" || return 1
+
+    return 0
+}
+
+# ==========================================================
+# 网站依赖初始化
+# ==========================================================
+
+init_website_env() {
+    local packages=()
+
+    command -v nginx >/dev/null 2>&1 ||
+        packages+=(nginx)
+
+    command -v crontab >/dev/null 2>&1 ||
+        packages+=(cron)
+
+    command -v dig >/dev/null 2>&1 ||
+        packages+=(dnsutils)
+
+    command -v socat >/dev/null 2>&1 ||
+        packages+=(socat)
+
+    command -v tar >/dev/null 2>&1 ||
+        packages+=(tar)
+
+    if (( ${#packages[@]} > 0 )); then
+        install_packages "${packages[@]}" || return 1
+    fi
+
+    local cmd
+
+    for cmd in nginx crontab dig socat tar; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            error "缺少必要命令：$cmd"
+            return 1
+        fi
+    done
+
+    info "正在检查 cron 服务..."
+
+    if ! systemctl enable --now cron; then
+        error "无法启用 cron 服务。"
+        return 1
+    fi
+
+    if ! systemctl is-active --quiet cron; then
+        error "cron 服务未正常运行。"
+        return 1
+    fi
+
+    success "cron 服务运行正常。"
+
+    mkdir -p \
+        /etc/nginx/sites-available \
+        /etc/nginx/sites-enabled \
+        /etc/nginx/conf.d \
+        /var/log/nginx || return 1
+
+    if [[ ! -s /etc/nginx/nginx.conf ||
+          ! -s /etc/nginx/mime.types ]]; then
+
+        warn "检测到 Nginx 核心配置缺失。"
+        info "尝试通过软件包恢复缺失文件..."
+
+        if ! DEBIAN_FRONTEND=noninteractive \
+            apt-get \
+            -o Dpkg::Options::="--force-confmiss" \
+            install --reinstall -y nginx-common; then
+
+            error "Nginx 核心配置恢复失败。"
+            return 1
+        fi
+    fi
+
+    if [[ ! -s /etc/nginx/nginx.conf ||
+          ! -s /etc/nginx/mime.types ]]; then
+
+        error "Nginx 核心配置仍然缺失。"
+        return 1
+    fi
+
+    if ! nginx -t; then
+        error "现有 Nginx 配置存在错误。"
+        error "为避免影响其他网站，已停止自动部署。"
+        return 1
+    fi
+
+    if ! systemctl enable nginx; then
+        error "Nginx 开机启动设置失败。"
+        return 1
+    fi
+
+    success "网站依赖环境初始化完成。"
+
+    return 0
+}
+
+# ==========================================================
+# 域名校验
+# ==========================================================
+
+valid_domain() {
+    local domain="\$1"
+    local label
+    local labels=()
+
+    (( ${#domain} <= 253 )) || return 1
+
+    [[ "$domain" == *.* ]] || return 1
+
+    [[ "$domain" =~ ^[a-z0-9.-]+$ ]] ||
+        return 1
+
+    [[ "$domain" != .* ]] || return 1
+    [[ "$domain" != *. ]] || return 1
+    [[ "$domain" != *..* ]] || return 1
+
+    IFS='.' read -r -a labels <<< "$domain"
+
+    for label in "${labels[@]}"; do
+        (( ${#label} >= 1 &&
+           ${#label} <= 63 )) || return 1
+
+        [[ "$label" != -* ]] || return 1
+        [[ "$label" != *- ]] || return 1
+    done
+
+    [[ "${domain##*.}" =~ [a-z] ]] || return 1
+
+    return 0
+}
+
+valid_email() {
+    local email="\$1"
+
+    [[ "$email" =~ ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,63}$ ]]
+}
+
+# ==========================================================
+# 状态文件
+# ==========================================================
+
+get_domain() {
+    jq -r '.domain // empty' "$STATE_FILE"
+}
+
+save_state() {
+    local domain="\$1"
+    local tmp
+
+    tmp=$(mktemp "$APP_DIR/.state.XXXXXXXX") ||
+        return 1
+
+    if ! jq -n \
+        --arg domain "$domain" \
+        --arg date "$(date -Is)" \
+        '{
+            domain: $domain,
+            updated_at: $date,
+            managed: true
+        }' > "$tmp"; then
+
+        rm -f "$tmp"
+        return 1
+    fi
+
+    chmod 600 "$tmp" || {
+        rm -f "$tmp"
+        return 1
+    }
+
+    mv -f "$tmp" "$STATE_FILE"
+}
+
+# ==========================================================
+# 网络检查
+# ==========================================================
 
 get_public_ip() {
-    curl -fsS4 https://api.ipify.org 2>/dev/null || curl -fsS4 https://icanhazip.com 2>/dev/null
+    curl -4fsS \
+        --connect-timeout 5 \
+        --max-time 10 \
+        https://api.ipify.org 2>/dev/null ||
+    curl -4fsS \
+        --connect-timeout 5 \
+        --max-time 10 \
+        https://icanhazip.com 2>/dev/null
 }
 
 resolve_domain_ipv4() {
-    local domain="$1"
-    local result=""
+    local domain="\$1"
 
-    if command -v dig >/dev/null 2>&1; then
-        result=$(dig +short A "$domain" 2>/dev/null | grep -E '^[0-9.]+$' | sort -u)
+    dig +time=3 +tries=2 +short A "$domain" \
+        2>/dev/null |
+        grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' |
+        sort -u
+}
+
+check_dns() {
+    local domain="\$1"
+    local ip
+    local records
+    local ipv6
+
+    ip=$(get_public_ip) || ip=""
+
+    records=$(resolve_domain_ipv4 "$domain") ||
+        records=""
+
+    ipv6=$(dig +short AAAA "$domain" 2>/dev/null) ||
+        ipv6=""
+
+    echo
+    info "本机 IPv4：${ip:-获取失败}"
+    info "域名 A 记录：${records:-未查询到}"
+
+    if [[ -n "$ipv6" ]]; then
+        info "域名 AAAA 记录：$ipv6"
+        warn "请确保 IPv6 同样能够访问当前网站。"
     fi
 
-    if [ -z "$result" ] && command -v getent >/dev/null 2>&1; then
-        result=$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1}' | sort -u)
-    fi
+    if [[ -z "$ip" || -z "$records" ]]; then
+        warn "无法完整确认域名解析。"
 
-    if [ -z "$result" ] && command -v nslookup >/dev/null 2>&1; then
-        result=$(nslookup "$domain" 2>/dev/null | awk '/^Address: / {print $2}' | grep -E '^[0-9.]+$' | sort -u)
-    fi
+        confirm "是否继续部署？" || return 1
 
-    echo "$result"
-}
+    elif ! grep -Fxq -- "$ip" <<< "$records"; then
+        warn "域名 A 记录与公网 IPv4 不匹配。"
+        warn "如果使用了 CDN，请确认 HTTP 验证路径可访问。"
 
-urlencode() {
-    local string="$1"
-    local strlen=${#string}
-    local encoded=""
-    local pos c o
+        confirm "是否继续部署？" || return 1
 
-    LC_ALL=C
-    for (( pos=0; pos<strlen; pos++ )); do
-        c=${string:$pos:1}
-        case "$c" in
-            [-_.~a-zA-Z0-9])
-                o="$c"
-                ;;
-            *)
-                printf -v o '%%%02X' "'$c"
-                ;;
-        esac
-        encoded+="$o"
-    done
-
-    echo "$encoded"
-}
-
-valid_port() {
-    [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
-}
-
-valid_uuid_format() {
-    [[ "$1" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]
-}
-
-valid_hex_string() {
-    [[ "$1" =~ ^[0-9a-fA-F]+$ ]]
-}
-
-ensure_json() {
-    if [ ! -s "$CONFIG_FILE" ]; then
-        cat > "$CONFIG_FILE" <<EOF
-{
-  "log": {
-    "level": "info",
-    "timestamp": true
-  },
-  "inbounds": [],
-  "outbounds": [
-    {
-      "type": "direct",
-      "tag": "direct"
-    }
-  ]
-}
-EOF
-        return
-    fi
-
-    if ! jq empty "$CONFIG_FILE" >/dev/null 2>&1; then
-        echo -e "${RED}检测到 config.json 不是有效 JSON，已备份并重建基础配置。${NC}"
-        cp "$CONFIG_FILE" "${CONFIG_FILE}.invalid.$(date +%s)"
-        cat > "$CONFIG_FILE" <<EOF
-{
-  "log": {
-    "level": "info",
-    "timestamp": true
-  },
-  "inbounds": [],
-  "outbounds": [
-    {
-      "type": "direct",
-      "tag": "direct"
-    }
-  ]
-}
-EOF
-    fi
-}
-
-cleanup_legacy_inbound_fields() {
-    if [ -f "$CONFIG_FILE" ] && command -v jq >/dev/null 2>&1 && jq empty "$CONFIG_FILE" >/dev/null 2>&1; then
-        TMP=$(mktemp)
-        jq '(.inbounds[]?) |= del(.sniff, .sniff_override_destination, .sniff_timeout, .domain_strategy, .udp_disable_domain_unmapping)' "$CONFIG_FILE" > "$TMP" && mv "$TMP" "$CONFIG_FILE"
-    fi
-}
-
-backup_config() {
-    cp "$CONFIG_FILE" "${CONFIG_FILE}.bak.$(date +%s)"
-}
-
-latest_backup_file() {
-    ls -t "${CONFIG_FILE}".bak.* 2>/dev/null | head -n 1
-}
-
-check_singbox_config() {
-    if ! command -v sing-box >/dev/null 2>&1; then
-        echo -e "${RED}sing-box 未安装。${NC}"
-        return 1
-    fi
-
-    cleanup_legacy_inbound_fields
-
-    sing-box check -c "$CONFIG_FILE" >/tmp/singbox_check.log 2>&1
-    if [ $? -ne 0 ]; then
-        echo -e "${RED}sing-box 配置检查失败：${NC}"
-        cat /tmp/singbox_check.log
-        return 1
-    fi
-
-    return 0
-}
-
-restart_singbox_checked() {
-    if ! check_singbox_config; then
-        return 1
-    fi
-
-    systemctl restart sing-box
-
-    if ! systemctl is-active sing-box >/dev/null 2>&1; then
-        echo -e "${RED}sing-box 启动失败，请查看日志：journalctl -u sing-box -e${NC}"
-        return 1
+    else
+        success "域名 IPv4 解析校验通过。"
     fi
 
     return 0
 }
 
 # ==========================================================
-# Nginx 核心配置自愈
-# 只有选择第 3 步部署网站时才执行
+# 端口检查
 # ==========================================================
-ensure_nginx_core_config() {
-    mkdir -p /etc/nginx
-    mkdir -p /etc/nginx/conf.d
-    mkdir -p /etc/nginx/sites-available
-    mkdir -p /etc/nginx/sites-enabled
-    mkdir -p /etc/nginx/modules-enabled
-    mkdir -p /var/log/nginx
 
-    if [ ! -f /etc/nginx/mime.types ]; then
-        echo -e "${YELLOW}检测到 /etc/nginx/mime.types 丢失，正在自动重建...${NC}"
+check_web_ports() {
+    local port
+    local listeners
 
-        cat > /etc/nginx/mime.types <<'EOF'
-types {
-    text/html                             html htm shtml;
-    text/css                              css;
-    text/xml                              xml;
-    image/gif                             gif;
-    image/jpeg                            jpeg jpg;
-    application/javascript                js;
-    application/atom+xml                  atom;
-    application/rss+xml                   rss;
-    text/mathml                           mml;
-    text/plain                            txt;
-    text/vnd.sun.j2me.app-descriptor      jad;
-    text/vnd.wap.wml                      wml;
-    text/x-component                      htc;
+    for port in 80 443; do
 
-    image/avif                            avif;
-    image/png                             png;
-    image/svg+xml                         svg svgz;
-    image/tiff                            tif tiff;
-    image/vnd.wap.wbmp                    wbmp;
-    image/webp                            webp;
-    image/x-icon                          ico;
-    image/x-jng                           jng;
-    image/x-ms-bmp                        bmp;
+        listeners=$(ss -H -ltnp \
+            "sport = :$port" 2>/dev/null) ||
+            return 1
 
-    font/woff                             woff;
-    font/woff2                            woff2;
+        if [[ -n "$listeners" ]]; then
 
-    application/java-archive              jar war ear;
-    application/json                      json;
-    application/mac-binhex40              hqx;
-    application/msword                    doc;
-    application/pdf                       pdf;
-    application/postscript                ps eps ai;
-    application/rtf                       rtf;
-    application/vnd.ms-excel              xls;
-    application/vnd.ms-powerpoint         ppt;
-    application/vnd.wap.wmlc              wmlc;
-    application/vnd.google-earth.kml+xml  kml;
-    application/vnd.google-earth.kmz      kmz;
-    application/x-7z-compressed           7z;
-    application/x-cocoa                   cco;
-    application/x-java-archive-diff       jardiff;
-    application/x-java-jnlp-file          jnlp;
-    application/x-makeself                run;
-    application/x-perl                    pl pm;
-    application/x-pilot                   prc pdb;
-    application/x-rar-compressed          rar;
-    application/x-redhat-package-manager  rpm;
-    application/x-sea                     sea;
-    application/x-shockwave-flash         swf;
-    application/x-stuffit                 sit;
-    application/x-tcl                     tcl tk;
-    application/x-x509-ca-cert            der pem crt;
-    application/x-xpinstall               xpi;
-    application/xhtml+xml                 xhtml;
-    application/xspf+xml                  xspf;
-    application/zip                       zip;
+            if grep -v '"nginx"' <<< "$listeners" |
+                grep -q .; then
 
-    application/octet-stream              bin exe dll;
-    application/octet-stream              deb;
-    application/octet-stream              dmg;
-    application/octet-stream              iso img;
-    application/octet-stream              msi msp msm;
+                error "端口 $port 已被其他服务占用。"
 
-    audio/midi                            mid midi kar;
-    audio/mpeg                            mp3;
-    audio/ogg                             ogg;
-    audio/x-m4a                           m4a;
-    audio/x-realaudio                     ra;
+                printf '%s\n' "$listeners"
 
-    video/3gpp                            3gpp 3gp;
-    video/mp2t                            ts;
-    video/mp4                             mp4;
-    video/mpeg                            mpeg mpg;
-    video/quicktime                       mov;
-    video/webm                            webm;
-    video/x-flv                           flv;
-    video/x-m4v                           m4v;
-    video/x-mng                           mng;
-    video/x-ms-asf                        asx asf;
-    video/x-ms-wmv                        wmv;
-    video/x-msvideo                       avi;
-}
-EOF
-    fi
+                warn "不会自动停止或终止其他服务。"
 
-    if [ ! -f /etc/nginx/nginx.conf ]; then
-        echo -e "${YELLOW}检测到 /etc/nginx/nginx.conf 丢失，正在自动重建...${NC}"
-
-        cat > /etc/nginx/nginx.conf <<'EOF'
-user www-data;
-worker_processes auto;
-pid /run/nginx.pid;
-
-include /etc/nginx/modules-enabled/*.conf;
-
-events {
-    worker_connections 768;
-}
-
-http {
-    sendfile on;
-    tcp_nopush on;
-    types_hash_max_size 2048;
-
-    include /etc/nginx/mime.types;
-    default_type application/octet-stream;
-
-    ssl_protocols TLSv1.2 TLSv1.3;
-    ssl_prefer_server_ciphers off;
-
-    access_log /var/log/nginx/access.log;
-    error_log /var/log/nginx/error.log;
-
-    gzip on;
-
-    include /etc/nginx/conf.d/*.conf;
-    include /etc/nginx/sites-enabled/*;
-}
-EOF
-    fi
-}
-
-# ==========================================================
-# 基础环境初始化
-# 不安装 Nginx
-# ==========================================================
-init_env() {
-    mkdir -p "$CONFIG_DIR"
-    [ ! -f "$ENV_FILE" ] && touch "$ENV_FILE"
-    chmod 600 "$ENV_FILE"
-
-    # shellcheck source=/dev/null
-    source "$ENV_FILE" 2>/dev/null
-
-    local need_install=0
-
-    for cmd in jq curl wget openssl; do
-        if ! command -v "$cmd" >/dev/null 2>&1; then
-            need_install=1
+                return 1
+            fi
         fi
     done
 
-    if [ "$need_install" -eq 1 ]; then
-        echo -e "${YELLOW}正在安装基础依赖：jq curl wget openssl ca-certificates...${NC}"
+    return 0
+}
 
-        if ! apt-get update -y; then
-            echo -e "${RED}apt update 失败。${NC}"
-            echo -e "${YELLOW}请检查 /etc/apt/sources.list 和 /etc/apt/sources.list.d/ 下是否有损坏的软件源。${NC}"
+# ==========================================================
+# Nginx 配置处理
+# ==========================================================
+
+reload_nginx() {
+    if ! nginx -t; then
+        error "Nginx 配置检测失败。"
+        return 1
+    fi
+
+    if systemctl is-active --quiet nginx; then
+
+        if ! systemctl reload nginx; then
+            error "Nginx 重载失败。"
             return 1
         fi
 
-        apt-get install -y jq curl wget openssl ca-certificates
-    fi
+    else
 
-    ensure_json
-    cleanup_legacy_inbound_fields
-
-    if [ ! -f /usr/local/bin/sk ]; then
-        ln -sf "$(realpath "$0")" /usr/local/bin/sk 2>/dev/null
-        chmod +x /usr/local/bin/sk 2>/dev/null
-    fi
-
-    return 0
-}
-
-# ==========================================================
-# 网站/证书环境初始化
-# 只有选择第 3 步时才执行
-# ==========================================================
-init_website_env() {
-    local need_install=0
-
-    for cmd in nginx socat fuser; do
-        if ! command -v "$cmd" >/dev/null 2>&1; then
-            need_install=1
-        fi
-    done
-
-    if ! command -v dig >/dev/null 2>&1; then
-        need_install=1
-    fi
-
-    if [ "$need_install" -eq 1 ]; then
-        echo -e "${YELLOW}正在安装网站/证书相关依赖：nginx socat dnsutils psmisc...${NC}"
-
-        if ! apt-get update -y; then
-            echo -e "${RED}apt update 失败，请检查系统软件源。${NC}"
+        if ! systemctl start nginx; then
+            error "Nginx 启动失败。"
             return 1
         fi
-
-        apt-get install -y nginx socat psmisc dnsutils ca-certificates
-
-        if ! command -v dig >/dev/null 2>&1; then
-            apt-get install -y bind9-dnsutils
-        fi
     fi
 
-    if ! command -v dig >/dev/null 2>&1; then
-        echo -e "${YELLOW}提示：dig 仍不可用，DNS 检测将使用 getent/nslookup 备用方式。${NC}"
+    sleep 1
+
+    if ! systemctl is-active --quiet nginx; then
+        error "Nginx 服务状态异常。"
+
+        journalctl -u nginx \
+            --no-pager -n 20 || true
+
+        return 1
     fi
-
-    ensure_nginx_core_config
-
-    systemctl enable nginx >/dev/null 2>&1
 
     return 0
 }
 
 # ==========================================================
-# 1. 安装 / 更新 sing-box
+# 备份及事务回滚
 # ==========================================================
-install_singbox() {
-    clear
-    echo -e "${BLUE}[1] 安装 / 更新 sing-box 核心环境${NC}"
 
-    if ! command -v jq >/dev/null 2>&1; then
-        apt-get update -y
-        apt-get install -y jq curl wget tar
+backup_file() {
+    local source="\$1"
+    local name="\$2"
+
+    if [[ -e "$source" || -L "$source" ]]; then
+        cp -a -- "$source" "$TX_DIR/$name" ||
+            return 1
     fi
+}
 
-    echo -e "${YELLOW}正在获取 GitHub 最新 Release 版本...${NC}"
-    LATEST_VER=$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases/latest 2>/dev/null | jq -r .tag_name | sed 's/^v//')
+begin_transaction() {
+    TX_DIR=$(mktemp -d \
+        "$BACKUP_DIR/backup-$(date +%Y%m%d-%H%M%S)-XXXXXXXX") ||
+        return 1
 
-    if [ -z "$LATEST_VER" ] || [ "$LATEST_VER" = "null" ]; then
-        echo -e "${RED}获取最新版本失败，请检查服务器是否能访问 GitHub。${NC}"
-        pause
-        return
+    chmod 700 "$TX_DIR" || return 1
+
+    backup_file "$NGINX_SITE" site ||
+        return 1
+
+    backup_file "$NGINX_LINK" link ||
+        return 1
+
+    backup_file "$STATE_FILE" state ||
+        return 1
+
+    backup_file "$WEB_ROOT/index.html" index ||
+        return 1
+
+    backup_file "$SSL_ROOT" ssl ||
+        return 1
+
+    TX_ACTIVE=1
+
+    success "配置备份完成：$TX_DIR"
+}
+
+restore_file() {
+    local target="\$1"
+    local name="\$2"
+
+    rm -f -- "$target" || return 1
+
+    if [[ -e "$TX_DIR/$name" ||
+          -L "$TX_DIR/$name" ]]; then
+
+        cp -a -- "$TX_DIR/$name" "$target" ||
+            return 1
     fi
+}
 
-    if command -v sing-box >/dev/null 2>&1; then
-        LOCAL_VER=$(sing-box version 2>/dev/null | head -n 1 | awk '{print $3}')
-        echo -e "${GREEN}本地版本：v${LOCAL_VER}${NC}"
-        echo -e "${GREEN}最新版本：v${LATEST_VER}${NC}"
+rollback_transaction() {
+    (( TX_ACTIVE == 1 )) || return 0
 
-        if [ "$LOCAL_VER" = "$LATEST_VER" ]; then
-            read -p "当前已是最新版，是否强制重装？(y/n): " REINSTALL
-            [ "$REINSTALL" != "y" ] && return
+    TX_ACTIVE=0
+
+    warn "部署失败，正在恢复原有配置..."
+
+    local failed=0
+
+    restore_file "$NGINX_SITE" site ||
+        failed=1
+
+    restore_file "$NGINX_LINK" link ||
+        failed=1
+
+    restore_file "$STATE_FILE" state ||
+        failed=1
+
+    restore_file "$WEB_ROOT/index.html" index ||
+        failed=1
+
+    if [[ "$SSL_ROOT" == "/etc/nginx/ssl/skyvault-web" ]]; then
+
+        rm -rf -- "$SSL_ROOT" || failed=1
+
+        if [[ -d "$TX_DIR/ssl" ]]; then
+            cp -a -- "$TX_DIR/ssl" "$SSL_ROOT" ||
+                failed=1
         fi
     fi
 
-    ARCH=$(uname -m)
-    case "$ARCH" in
-        x86_64)  SINGBOX_ARCH="linux-amd64" ;;
-        aarch64) SINGBOX_ARCH="linux-arm64" ;;
-        armv7l)  SINGBOX_ARCH="linux-armv7" ;;
-        *)       SINGBOX_ARCH="linux-amd64" ;;
-    esac
-
-    echo -e "${GREEN}系统架构：$ARCH -> $SINGBOX_ARCH${NC}"
-
-    TMP_DIR=$(mktemp -d)
-    cd "$TMP_DIR" || return
-
-    DOWNLOAD_URL="https://github.com/SagerNet/sing-box/releases/download/v${LATEST_VER}/sing-box-${LATEST_VER}-${SINGBOX_ARCH}.tar.gz"
-
-    echo -e "${YELLOW}下载地址：$DOWNLOAD_URL${NC}"
-    if ! wget -O sing-box.tar.gz "$DOWNLOAD_URL"; then
-        echo -e "${RED}下载失败。${NC}"
-        rm -rf "$TMP_DIR"
-        pause
-        return
+    if ! reload_nginx; then
+        failed=1
     fi
 
-    if ! tar -xzf sing-box.tar.gz; then
-        echo -e "${RED}解压失败。${NC}"
-        rm -rf "$TMP_DIR"
-        pause
-        return
-    fi
-
-    systemctl stop sing-box >/dev/null 2>&1
-
-    if [ ! -f sing-box-*/sing-box ]; then
-        echo -e "${RED}未找到 sing-box 可执行文件。${NC}"
-        rm -rf "$TMP_DIR"
-        pause
-        return
-    fi
-
-    cp sing-box-*/sing-box /usr/local/bin/sing-box
-    chmod +x /usr/local/bin/sing-box
-
-    cat > /etc/systemd/system/sing-box.service <<EOF
-[Unit]
-Description=sing-box service
-Documentation=https://sing-box.sagernet.org
-After=network.target nss-lookup.target
-
-[Service]
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
-ExecStart=/usr/local/bin/sing-box run -c /etc/sing-box/config.json
-Restart=on-failure
-RestartSec=10s
-LimitNOFILE=infinity
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-    cd /root || true
-    rm -rf "$TMP_DIR"
-
-    ensure_json
-    cleanup_legacy_inbound_fields
-
-    systemctl daemon-reload
-    systemctl enable sing-box >/dev/null 2>&1
-
-    if check_singbox_config; then
-        systemctl restart sing-box
-        echo -e "${GREEN}sing-box 安装 / 更新完成。当前状态：$(systemctl is-active sing-box)${NC}"
+    if (( failed == 0 )); then
+        success "原有配置已恢复。"
     else
-        echo -e "${RED}配置检查失败，未启动 sing-box。${NC}"
+        error "部分配置恢复失败。"
+        error "请检查备份目录：$TX_DIR"
     fi
 
-    pause
+    return "$failed"
+}
+
+commit_transaction() {
+    TX_ACTIVE=0
+    success "本次部署已提交。"
+}
+
+cleanup() {
+    if (( TX_ACTIVE == 1 )); then
+        rollback_transaction || true
+    fi
+
+    if [[ -n "$WORK_DIR" &&
+          "$WORK_DIR" == /tmp/skyvault-web.* &&
+          -d "$WORK_DIR" ]]; then
+
+        rm -rf -- "$WORK_DIR"
+    fi
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# ==========================================================
+# acme.sh 环境
+# ==========================================================
+
+install_acme() {
+    local email
+    local installer="$WORK_DIR/acme-installer.sh"
+
+    if [[ -x "$ACME_BIN" ]]; then
+
+        if "$ACME_BIN" --version; then
+            success "acme.sh 已安装。"
+            return 0
+        fi
+
+        error "现有 acme.sh 无法正常运行。"
+        return 1
+    fi
+
+    if ! command -v crontab >/dev/null 2>&1; then
+        error "未安装 crontab。"
+        return 1
+    fi
+
+    if ! systemctl is-active --quiet cron; then
+        error "cron 服务未运行。"
+        return 1
+    fi
+
+    echo
+    read -r -p "请输入证书注册邮箱: " email ||
+        return 1
+
+    if ! valid_email "$email"; then
+        error "邮箱格式不正确。"
+        return 1
+    fi
+
+    info "正在下载 acme.sh 官方安装程序..."
+
+    if ! curl -fsSL \
+        --retry 3 \
+        --connect-timeout 15 \
+        --max-time 120 \
+        https://get.acme.sh \
+        -o "$installer"; then
+
+        error "acme.sh 安装程序下载失败。"
+        return 1
+    fi
+
+    if [[ ! -s "$installer" ]]; then
+        error "下载的安装程序为空。"
+        return 1
+    fi
+
+    if ! sh -n "$installer"; then
+        error "安装程序语法检查失败。"
+        return 1
+    fi
+
+    info "正在安装 acme.sh..."
+
+    if ! HOME=/root sh "$installer" email="$email"; then
+        error "acme.sh 安装失败。"
+        return 1
+    fi
+
+    if [[ ! -x "$ACME_BIN" ]]; then
+        error "没有找到 acme.sh 可执行文件。"
+        return 1
+    fi
+
+    if ! "$ACME_BIN" --version; then
+        error "acme.sh 安装验证失败。"
+        return 1
+    fi
+
+    success "acme.sh 安装完成。"
 }
 
 # ==========================================================
-# 2. 添加 Shadowsocks 2022 节点
+# 自动续签检查
 # ==========================================================
-add_ss2022() {
-    clear
-    echo -e "${BLUE}[2] 添加 Shadowsocks 2022 节点${NC}"
 
-    if ! command -v sing-box >/dev/null 2>&1; then
-        echo -e "${RED}请先安装 sing-box。${NC}"
-        pause
-        return
+check_renewal() {
+    if ! command -v crontab >/dev/null 2>&1; then
+        error "crontab 不存在。"
+        return 1
     fi
 
-    read -p "请输入节点标签，例如 ss-hk: " TAG
-    [ -z "$TAG" ] && TAG="SS_2022_$(openssl rand -hex 3)"
-
-    if jq -e --arg tag "$TAG" '.inbounds[]? | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null; then
-        echo -e "${RED}标签已存在，请换一个。${NC}"
-        pause
-        return
+    if ! systemctl is-active --quiet cron; then
+        error "cron 未运行。"
+        return 1
     fi
 
-    read -p "请输入端口，回车随机: " PORT
-    [ -z "$PORT" ] && PORT=$((RANDOM % 55535 + 10000))
+    if crontab -l 2>/dev/null |
+        grep -F 'acme.sh' |
+        grep -Fq -- '--cron'; then
 
-    if ! valid_port "$PORT"; then
-        echo -e "${RED}端口无效。${NC}"
-        pause
-        return
+        success "已检测到 acme.sh 自动续签任务。"
+        return 0
     fi
 
-    if jq -e --argjson port "$PORT" '.inbounds[]? | select(.listen_port == $port)' "$CONFIG_FILE" >/dev/null; then
-        echo -e "${RED}端口已被已有入站占用。${NC}"
-        pause
-        return
+    warn "未检测到 acme.sh 自动续签任务。"
+
+    return 1
+}
+
+ensure_renewal() {
+    if check_renewal; then
+        return 0
     fi
 
-    echo "请选择加密方式："
-    echo "1) 2022-blake3-aes-128-gcm"
-    echo "2) 2022-blake3-aes-256-gcm 默认"
-    echo "3) 2022-blake3-chacha20-poly1305"
-    read -p "请选择 [1-3]: " METHOD_CHOICE
-
-    case "$METHOD_CHOICE" in
-        1)
-            METHOD="2022-blake3-aes-128-gcm"
-            PASSWORD=$(sing-box generate rand --base64 16 2>/dev/null || openssl rand -base64 16)
-            ;;
-        3)
-            METHOD="2022-blake3-chacha20-poly1305"
-            PASSWORD=$(sing-box generate rand --base64 32 2>/dev/null || openssl rand -base64 32)
-            ;;
-        *)
-            METHOD="2022-blake3-aes-256-gcm"
-            PASSWORD=$(sing-box generate rand --base64 32 2>/dev/null || openssl rand -base64 32)
-            ;;
-    esac
-
-    backup_config
-
-    TMP=$(mktemp)
-    jq \
-      --arg tag "$TAG" \
-      --arg method "$METHOD" \
-      --arg password "$PASSWORD" \
-      --argjson port "$PORT" \
-      '.inbounds += [{
-        "type": "shadowsocks",
-        "tag": $tag,
-        "listen": "::",
-        "listen_port": $port,
-        "method": $method,
-        "password": $password
-      }]' "$CONFIG_FILE" > "$TMP" && mv "$TMP" "$CONFIG_FILE"
-
-    if ! restart_singbox_checked; then
-        echo -e "${RED}新配置无效，正在回滚。${NC}"
-        BAK=$(latest_backup_file)
-        [ -n "$BAK" ] && cp "$BAK" "$CONFIG_FILE"
-        systemctl restart sing-box >/dev/null 2>&1
-        pause
-        return
+    if [[ ! -x "$ACME_BIN" ]]; then
+        error "acme.sh 尚未安装。"
+        return 1
     fi
 
-    LOCAL_IP=$(get_public_ip)
-    BASE64_CREDS=$(echo -n "${METHOD}:${PASSWORD}" | base64 | tr -d '\n' | tr -d '=')
-    URL_TAG=$(urlencode "$TAG")
-    SHARE_LINK="ss://${BASE64_CREDS}@${LOCAL_IP}:${PORT}#${URL_TAG}"
+    info "正在尝试安装自动续签任务..."
 
-    echo -e "${GREEN}Shadowsocks 2022 节点已添加。${NC}"
-    echo "标签：$TAG"
-    echo "端口：$PORT"
-    echo "加密：$METHOD"
-    echo "密钥：$PASSWORD"
-    echo -e "${YELLOW}分享链接：${NC}"
-    echo "$SHARE_LINK"
+    if ! "$ACME_BIN" --install-cronjob; then
+        error "自动续签任务安装失败。"
+        return 1
+    fi
 
-    pause
+    check_renewal
 }
 
 # ==========================================================
-# 3. 部署 / 更新 SkyVault Drive 伪装网站 + SSL
+# 网站页面
 # ==========================================================
-deploy_website() {
-    clear
-    echo -e "${BLUE}[3] 部署 / 更新 SkyVault Drive 伪装网站 + SSL${NC}"
 
-    if ! init_website_env; then
-        echo -e "${RED}网站/证书环境初始化失败。${NC}"
-        pause
-        return
-    fi
+create_website() {
+    local tmp
 
-    read -p "请输入绑定域名，例如 drive.example.com: " DOMAIN
-    if [ -z "$DOMAIN" ]; then
-        echo -e "${RED}域名不能为空。${NC}"
-        pause
-        return
-    fi
+    install -d -m 755 \
+        "$WEB_ROOT" \
+        "$WEB_ROOT/.well-known" \
+        "$WEB_ROOT/.well-known/acme-challenge" ||
+        return 1
 
-    LOCAL_IP=$(get_public_ip)
-    DOMAIN_IPS=$(resolve_domain_ipv4 "$DOMAIN")
+    tmp=$(mktemp "$WEB_ROOT/.index.XXXXXXXX") ||
+        return 1
 
-    echo -e "${YELLOW}本机 IPv4：${LOCAL_IP:-获取失败}${NC}"
-    echo -e "${YELLOW}域名 A 记录：${DOMAIN_IPS:-未查询到}${NC}"
-
-    if [ -z "$LOCAL_IP" ]; then
-        echo -e "${RED}无法获取本机公网 IPv4，请检查服务器网络。${NC}"
-        pause
-        return
-    fi
-
-    if [ -z "$DOMAIN_IPS" ]; then
-        echo -e "${RED}未能查询到域名 A 记录。${NC}"
-        echo -e "${YELLOW}这可能是 VPS 本机 DNS 查询异常，不一定代表 DNS 面板没有记录。${NC}"
-        read -p "是否继续尝试申请证书？(y/n): " FORCE
-        [ "$FORCE" != "y" ] && return
-    elif ! echo "$DOMAIN_IPS" | grep -qx "$LOCAL_IP"; then
-        echo -e "${RED}警告：域名 A 记录未解析到本机 IPv4。${NC}"
-        echo -e "${YELLOW}如果使用 Cloudflare，请确保该记录为 DNS only / 灰云。${NC}"
-        read -p "是否继续？(y/n): " FORCE
-        [ "$FORCE" != "y" ] && return
-    else
-        echo -e "${GREEN}域名解析校验通过：$DOMAIN -> $LOCAL_IP${NC}"
-    fi
-
-    sed -i '/^MY_DOMAIN=/d' "$ENV_FILE"
-    echo "MY_DOMAIN=\"$DOMAIN\"" >> "$ENV_FILE"
-
-    mkdir -p "$WEB_ROOT/.well-known/acme-challenge"
-    mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled
-
-    ensure_nginx_core_config
-
-    cat > "$WEB_ROOT/index.html" <<'EOF'
+    cat > "$tmp" <<'HTML'
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>SkyVault Drive - Secure Private Storage</title>
-    <style>
-        body {
-            margin: 0;
-            min-height: 100vh;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            background: #0f172a;
-            color: #e2e8f0;
-            font-family: Arial, sans-serif;
-        }
-        .card {
-            width: 420px;
-            max-width: calc(100vw - 40px);
-            padding: 36px;
-            border-radius: 24px;
-            background: rgba(15, 23, 42, .86);
-            border: 1px solid rgba(148, 163, 184, .18);
-            box-shadow: 0 30px 80px rgba(0,0,0,.35);
-            text-align: center;
-        }
-        .logo {
-            width: 70px;
-            height: 70px;
-            margin: 0 auto 18px;
-            border-radius: 20px;
-            background: linear-gradient(135deg, #4f46e5, #7c3aed);
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            font-size: 34px;
-        }
-        h1 {
-            margin: 0;
-            font-size: 28px;
-        }
-        p {
-            color: #94a3b8;
-            line-height: 1.7;
-        }
-        input {
-            width: 100%;
-            box-sizing: border-box;
-            margin-top: 12px;
-            padding: 13px;
-            border-radius: 12px;
-            border: 1px solid #334155;
-            background: #020617;
-            color: #e2e8f0;
-        }
-        button {
-            width: 100%;
-            margin-top: 18px;
-            padding: 13px;
-            border: 0;
-            border-radius: 12px;
-            background: linear-gradient(135deg, #4f46e5, #7c3aed);
-            color: white;
-            font-weight: bold;
-            cursor: pointer;
-        }
-        .foot {
-            margin-top: 24px;
-            color: #64748b;
-            font-size: 12px;
-        }
-    </style>
+<meta charset="UTF-8">
+<meta name="viewport"
+      content="width=device-width, initial-scale=1.0">
+
+<title>SkyVault Drive</title>
+
+<style>
+* {
+    box-sizing: border-box;
+}
+
+body {
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background:
+        radial-gradient(
+            circle at 20% 20%,
+            #1e2850,
+            transparent 45%
+        ),
+        #0f172a;
+    color: #e2e8f0;
+    font-family: system-ui, sans-serif;
+}
+
+.card {
+    width: 580px;
+    max-width: 100%;
+    padding: 48px;
+    background: rgba(15,23,42,.82);
+    border: 1px solid rgba(148,163,184,.2);
+    border-radius: 26px;
+    box-shadow: 0 30px 80px rgba(0,0,0,.3);
+    text-align: center;
+}
+
+.logo {
+    margin: 0 auto 24px;
+    width: 78px;
+    height: 78px;
+    display: grid;
+    place-items: center;
+    background: linear-gradient(
+        135deg,
+        #4f46e5,
+        #7c3aed
+    );
+    border-radius: 24px;
+    font-size: 38px;
+}
+
+h1 {
+    margin: 0;
+    font-size: 34px;
+}
+
+p {
+    color: #94a3b8;
+    line-height: 1.8;
+}
+
+.status {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 20px;
+    padding: 10px 18px;
+    border-radius: 30px;
+    color: #a7f3d0;
+    background: rgba(16,185,129,.12);
+}
+
+.dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: #34d399;
+}
+
+footer {
+    margin-top: 36px;
+    color: #64748b;
+    font-size: 12px;
+}
+
+@media (max-width: 480px) {
+    .card {
+        padding: 30px 22px;
+    }
+
+    h1 {
+        font-size: 28px;
+    }
+}
+</style>
 </head>
+
 <body>
-<div class="card">
+
+<main class="card">
+
     <div class="logo">☁</div>
+
     <h1>SkyVault Drive</h1>
-    <p>Distributed encrypted storage gateway</p>
-    <form onsubmit="event.preventDefault(); alert('Gateway authentication failed.');">
-        <input placeholder="Node UID" required>
-        <input placeholder="Cluster Key" type="password" required>
-        <button>Enter Secure Area</button>
-    </form>
-    <div class="foot">STATUS: ENCRYPTED · SkyVault Infrastructure</div>
-</div>
+
+    <p>
+        Welcome to SkyVault Drive.
+        <br>
+        This website is under development.
+    </p>
+
+    <div class="status">
+        <span class="dot"></span>
+        Website Online
+    </div>
+
+    <footer>
+        SkyVault Drive
+    </footer>
+
+</main>
+
 </body>
 </html>
-EOF
+HTML
 
-    cat > "$NGINX_SITE" <<EOF
-server {
-    listen 80;
-    listen [::]:80;
-    server_name $DOMAIN;
-
-    location ^~ /.well-known/acme-challenge/ {
-        root $WEB_ROOT;
-        default_type text/plain;
-        try_files \$uri =404;
-    }
-
-    location / {
-        return 301 https://\$host\$request_uri;
-    }
-}
-EOF
-
-    ln -sf "$NGINX_SITE" "$NGINX_LINK"
-    rm -f /etc/nginx/sites-enabled/default 2>/dev/null
-
-    if ! nginx -t; then
-        echo -e "${RED}Nginx HTTP 配置检测失败。${NC}"
-        pause
-        return
+    if [[ ! -s "$tmp" ]]; then
+        rm -f "$tmp"
+        return 1
     fi
 
-    systemctl restart nginx
+    chmod 644 "$tmp" || return 1
 
-    if [ ! -f "$HOME/.acme.sh/acme.sh" ]; then
-        echo -e "${YELLOW}正在安装 acme.sh...${NC}"
-        curl https://get.acme.sh | sh -s email="admin@$DOMAIN"
-    fi
-
-    "$HOME/.acme.sh/acme.sh" --set-default-ca --server letsencrypt
-
-    echo -e "${YELLOW}正在使用 webroot 模式申请 ECC 证书...${NC}"
-    "$HOME/.acme.sh/acme.sh" --issue -d "$DOMAIN" -w "$WEB_ROOT" --keylength ec-256
-
-    if [ ! -f "$HOME/.acme.sh/${DOMAIN}_ecc/fullchain.cer" ]; then
-        echo -e "${RED}证书签发失败。请检查 DNS、80 端口、防火墙、Cloudflare 是否灰云。${NC}"
-        pause
-        return
-    fi
-
-    mkdir -p "/etc/nginx/ssl/$DOMAIN"
-
-    "$HOME/.acme.sh/acme.sh" --install-cert -d "$DOMAIN" --ecc \
-        --key-file "/etc/nginx/ssl/$DOMAIN/privkey.key" \
-        --fullchain-file "/etc/nginx/ssl/$DOMAIN/fullchain.cer" \
-        --reloadcmd "systemctl reload nginx"
-
-    cat > "$NGINX_SITE" <<EOF
-server {
-    listen 80;
-    listen [::]:80;
-    server_name $DOMAIN;
-
-    location ^~ /.well-known/acme-challenge/ {
-        root $WEB_ROOT;
-        default_type text/plain;
-        try_files \$uri =404;
-    }
-
-    location / {
-        return 301 https://\$host\$request_uri;
-    }
+    mv -f "$tmp" "$WEB_ROOT/index.html"
 }
 
-server {
-    listen 127.0.0.1:8443 ssl;
-    server_name $DOMAIN;
+# ==========================================================
+# HTTP 配置
+# ==========================================================
 
-    ssl_certificate /etc/nginx/ssl/$DOMAIN/fullchain.cer;
-    ssl_certificate_key /etc/nginx/ssl/$DOMAIN/privkey.key;
-    ssl_protocols TLSv1.2 TLSv1.3;
+write_http_config() {
+    local domain="\$1"
+    local tmp
+
+    tmp=$(mktemp \
+        /etc/nginx/sites-available/.skyvault.XXXXXXXX) ||
+        return 1
+
+    cat > "$tmp" <<EOF
+server {
+    listen 80;
+
+    server_name $domain;
 
     root $WEB_ROOT;
+
     index index.html;
+
+    location ^~ /.well-known/acme-challenge/ {
+        default_type text/plain;
+        try_files \$uri =404;
+    }
 
     location / {
         try_files \$uri \$uri/ =404;
@@ -865,858 +951,932 @@ server {
 }
 EOF
 
-    if ! nginx -t; then
-        echo -e "${RED}Nginx SSL 配置检测失败。${NC}"
-        pause
-        return
-    fi
+    chmod 644 "$tmp" || return 1
 
-    systemctl restart nginx
+    mv -f "$tmp" "$NGINX_SITE" ||
+        return 1
 
-    echo -e "${GREEN}SkyVault Drive 伪装网站部署完成。${NC}"
-    echo -e "${YELLOW}说明：Nginx HTTPS 只监听 127.0.0.1:8443。公网 443 将由 sing-box Reality 接管。${NC}"
-    echo -e "${YELLOW}完成第 4 步后，Reality 探测流量会看到这个伪装网站。${NC}"
+    ln -sfn "$NGINX_SITE" "$NGINX_LINK" ||
+        return 1
 
-    pause
+    reload_nginx
 }
 
 # ==========================================================
-# 4. 添加 VLESS-REALITY 自偷节点
+# 本机 HTTP 验证路径测试
 # ==========================================================
-add_vless_reality() {
-    clear
-    echo -e "${BLUE}[4] 添加 VLESS-REALITY 自偷节点${NC}"
 
-    if ! command -v sing-box >/dev/null 2>&1; then
-        echo -e "${RED}请先安装 sing-box。${NC}"
-        pause
-        return
+check_webroot() {
+    local domain="\$1"
+    local token
+    local test_file
+    local result
+
+    token=$(openssl rand -hex 16) ||
+        return 1
+
+    test_file="$WEB_ROOT/.well-known/acme-challenge/$token"
+
+    printf '%s' "$token" > "$test_file" ||
+        return 1
+
+    chmod 644 "$test_file" || {
+        rm -f "$test_file"
+        return 1
+    }
+
+    result=$(curl -fsS \
+        --noproxy '*' \
+        --max-time 10 \
+        --resolve "$domain:80:127.0.0.1" \
+        "http://$domain/.well-known/acme-challenge/$token") ||
+        result=""
+
+    rm -f "$test_file"
+
+    if [[ "$result" != "$token" ]]; then
+        error "本机 HTTP 验证目录测试失败。"
+        return 1
     fi
 
-    # shellcheck source=/dev/null
-    source "$ENV_FILE" 2>/dev/null
-
-    if [ -z "$MY_DOMAIN" ]; then
-        echo -e "${YELLOW}未检测到已部署域名。${NC}"
-        read -p "请输入用于自偷的域名: " MY_DOMAIN
-        [ -z "$MY_DOMAIN" ] && return
-    fi
-
-    if [ ! -f "/etc/nginx/ssl/$MY_DOMAIN/fullchain.cer" ]; then
-        echo -e "${RED}未找到该域名证书，请先执行第 3 步部署伪装网站。${NC}"
-        pause
-        return
-    fi
-
-    read -p "请输入节点标签，例如 vless_reality: " TAG
-    [ -z "$TAG" ] && TAG="VLESS_Reality_$(openssl rand -hex 3)"
-
-    if jq -e --arg tag "$TAG" '.inbounds[]? | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null; then
-        echo -e "${RED}标签已存在。${NC}"
-        pause
-        return
-    fi
-
-    if jq -e '.inbounds[]? | select(.listen_port == 443)' "$CONFIG_FILE" >/dev/null; then
-        echo -e "${RED}已有入站占用 443。Reality 自偷模式建议只保留一个公网 443 入站。${NC}"
-        pause
-        return
-    fi
-
-    UUID=$(sing-box generate uuid)
-    KEYPAIR=$(sing-box generate reality-keypair)
-    PRIVATE_KEY=$(echo "$KEYPAIR" | grep -i "PrivateKey" | awk '{print $2}')
-    PUBLIC_KEY=$(echo "$KEYPAIR" | grep -i "PublicKey" | awk '{print $2}')
-    SHORT_ID=$(openssl rand -hex 8)
-
-    if [ -z "$PRIVATE_KEY" ] || [ -z "$PUBLIC_KEY" ]; then
-        echo -e "${RED}Reality 密钥生成失败。${NC}"
-        pause
-        return
-    fi
-
-    backup_config
-
-    TMP=$(mktemp)
-
-    # sing-box 1.13+ 已移除 legacy inbound fields，
-    # 这里不再写 sniff / sniff_override_destination。
-    jq \
-      --arg tag "$TAG" \
-      --arg uuid "$UUID" \
-      --arg domain "$MY_DOMAIN" \
-      --arg private_key "$PRIVATE_KEY" \
-      --arg short_id "$SHORT_ID" \
-      '.inbounds += [{
-        "type": "vless",
-        "tag": $tag,
-        "listen": "::",
-        "listen_port": 443,
-        "users": [
-          {
-            "uuid": $uuid,
-            "flow": "xtls-rprx-vision"
-          }
-        ],
-        "tls": {
-          "enabled": true,
-          "server_name": $domain,
-          "reality": {
-            "enabled": true,
-            "handshake": {
-              "server": "127.0.0.1",
-              "server_port": 8443
-            },
-            "private_key": $private_key,
-            "short_id": [
-              $short_id
-            ]
-          }
-        }
-      }]' "$CONFIG_FILE" > "$TMP" && mv "$TMP" "$CONFIG_FILE"
-
-    SAFE_TAG=$(safe_var_name "$TAG")
-    sed -i "/^${SAFE_TAG}_PUBLIC_KEY=/d" "$ENV_FILE"
-    sed -i "/^${SAFE_TAG}_SHORT_ID=/d" "$ENV_FILE"
-    echo "${SAFE_TAG}_PUBLIC_KEY=\"$PUBLIC_KEY\"" >> "$ENV_FILE"
-    echo "${SAFE_TAG}_SHORT_ID=\"$SHORT_ID\"" >> "$ENV_FILE"
-
-    if ! restart_singbox_checked; then
-        echo -e "${RED}新配置无效，正在回滚。${NC}"
-        BAK=$(latest_backup_file)
-        [ -n "$BAK" ] && cp "$BAK" "$CONFIG_FILE"
-        sed -i "/^${SAFE_TAG}_PUBLIC_KEY=/d" "$ENV_FILE"
-        sed -i "/^${SAFE_TAG}_SHORT_ID=/d" "$ENV_FILE"
-        systemctl restart sing-box >/dev/null 2>&1
-        pause
-        return
-    fi
-
-    URL_TAG=$(urlencode "$TAG")
-    SHARE_LINK="vless://${UUID}@${MY_DOMAIN}:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${MY_DOMAIN}&fp=chrome&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&type=tcp#${URL_TAG}"
-
-    echo -e "${GREEN}VLESS-REALITY 自偷节点创建成功。${NC}"
-    echo "标签：$TAG"
-    echo "域名/SNI：$MY_DOMAIN"
-    echo "端口：443"
-    echo "UUID：$UUID"
-    echo "PublicKey：$PUBLIC_KEY"
-    echo "ShortID：$SHORT_ID"
-    echo -e "${YELLOW}分享链接：${NC}"
-    echo "$SHARE_LINK"
-
-    pause
+    success "本机 Webroot 验证目录正常。"
+    warn "此检查不代表公网防火墙已放行 80 端口。"
 }
 
 # ==========================================================
-# 5. 查看配置和分享链接
+# 证书检查
 # ==========================================================
-view_configs() {
-    clear
-    echo -e "${BLUE}当前节点配置与分享链接${NC}"
 
-    # shellcheck source=/dev/null
-    source "$ENV_FILE" 2>/dev/null
+verify_certificate() {
+    local domain="\$1"
+    local cert="\$2"
+    local key="\$3"
 
-    LOCAL_IP=$(get_public_ip)
-    LENGTH=$(jq '.inbounds | length' "$CONFIG_FILE")
+    local cert_pub
+    local key_pub
 
-    if [ "$LENGTH" -eq 0 ]; then
-        echo -e "${YELLOW}暂无节点。${NC}"
-        pause
-        return
+    if [[ ! -s "$cert" || ! -s "$key" ]]; then
+        error "证书或私钥文件不存在。"
+        return 1
     fi
 
-    for ((i=0; i<LENGTH; i++)); do
-        TYPE=$(jq -r ".inbounds[$i].type" "$CONFIG_FILE")
-        TAG=$(jq -r ".inbounds[$i].tag" "$CONFIG_FILE")
-        PORT=$(jq -r ".inbounds[$i].listen_port" "$CONFIG_FILE")
+    if ! openssl x509 \
+        -in "$cert" \
+        -noout \
+        -checkend 0 >/dev/null 2>&1; then
 
-        echo -e "${PURPLE}[$i] $TAG ($TYPE)${NC}"
+        error "证书已过期或格式错误。"
+        return 1
+    fi
 
-        if [ "$TYPE" = "shadowsocks" ]; then
-            METHOD=$(jq -r ".inbounds[$i].method" "$CONFIG_FILE")
-            PASSWORD=$(jq -r ".inbounds[$i].password" "$CONFIG_FILE")
-            BASE64_CREDS=$(echo -n "${METHOD}:${PASSWORD}" | base64 | tr -d '\n' | tr -d '=')
-            URL_TAG=$(urlencode "$TAG")
-            LINK="ss://${BASE64_CREDS}@${LOCAL_IP}:${PORT}#${URL_TAG}"
+    if ! openssl x509 \
+        -in "$cert" \
+        -noout \
+        -checkhost "$domain" >/dev/null 2>&1; then
 
-            echo "端口：$PORT"
-            echo "加密：$METHOD"
-            echo "密钥：$PASSWORD"
-            echo -e "${YELLOW}链接：$LINK${NC}"
+        error "证书不匹配当前域名。"
+        return 1
+    fi
 
-        elif [ "$TYPE" = "vless" ]; then
-            UUID=$(jq -r ".inbounds[$i].users[0].uuid" "$CONFIG_FILE")
-            DOMAIN=$(jq -r ".inbounds[$i].tls.server_name" "$CONFIG_FILE")
+    cert_pub=$(openssl x509 \
+        -in "$cert" \
+        -pubkey -noout 2>/dev/null) ||
+        return 1
 
-            SAFE_TAG=$(safe_var_name "$TAG")
-            eval PUB_KEY="\$${SAFE_TAG}_PUBLIC_KEY"
-            eval SID="\$${SAFE_TAG}_SHORT_ID"
+    key_pub=$(openssl pkey \
+        -in "$key" \
+        -pubout 2>/dev/null) ||
+        return 1
 
-            if [ -z "$PUB_KEY" ] || [ -z "$SID" ]; then
-                echo -e "${RED}警告：未找到 PublicKey 或 ShortID，可能环境文件被清理。${NC}"
-            else
-                URL_TAG=$(urlencode "$TAG")
-                LINK="vless://${UUID}@${DOMAIN}:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${DOMAIN}&fp=chrome&pbk=${PUB_KEY}&sid=${SID}&type=tcp#${URL_TAG}"
-                echo "端口：443"
-                echo "UUID：$UUID"
-                echo "SNI：$DOMAIN"
-                echo "PublicKey：$PUB_KEY"
-                echo "ShortID：$SID"
-                echo -e "${YELLOW}链接：$LINK${NC}"
-            fi
+    if [[ -z "$cert_pub" ||
+          "$cert_pub" != "$key_pub" ]]; then
+
+        error "证书与私钥不匹配。"
+        return 1
+    fi
+
+    success "证书有效期、域名及私钥匹配检查通过。"
+}
+
+# ==========================================================
+# 签发和安装证书
+# ==========================================================
+
+issue_certificate() {
+    local domain="\$1"
+
+    local ssl_dir="$SSL_ROOT/$domain"
+
+    local cert="$ssl_dir/fullchain.cer"
+    local key="$ssl_dir/privkey.key"
+
+    local result=0
+
+    info "正在申请 Let's Encrypt ECC 证书..."
+
+    "$ACME_BIN" \
+        --issue \
+        --server letsencrypt \
+        -d "$domain" \
+        -w "$WEB_ROOT" \
+        --keylength ec-256 ||
+        result=$?
+
+    case "$result" in
+        0)
+            success "证书签发命令执行成功。"
+            ;;
+
+        2)
+            warn "证书可能尚未到续签时间。"
+            info "将继续检查已有证书。"
+            ;;
+
+        *)
+            error "证书签发失败，退出码：$result"
+            return 1
+            ;;
+    esac
+
+    install -d -m 700 "$ssl_dir" ||
+        return 1
+
+    info "正在安装证书..."
+
+    if ! "$ACME_BIN" \
+        --install-cert \
+        -d "$domain" \
+        --ecc \
+        --key-file "$key" \
+        --fullchain-file "$cert" \
+        --reloadcmd "nginx -t && systemctl reload nginx"; then
+
+        error "证书安装失败。"
+        return 1
+    fi
+
+    chmod 600 "$key" || return 1
+    chmod 644 "$cert" || return 1
+
+    if ! verify_certificate "$domain" "$cert" "$key"; then
+        return 1
+    fi
+
+    success "证书安装完成。"
+}
+
+# ==========================================================
+# 标准 HTTPS 网站配置
+# ==========================================================
+
+write_https_config() {
+    local domain="\$1"
+    local ssl_dir="$SSL_ROOT/$domain"
+    local tmp
+
+    tmp=$(mktemp \
+        /etc/nginx/sites-available/.skyvault.XXXXXXXX) ||
+        return 1
+
+    cat > "$tmp" <<EOF
+server {
+    listen 80;
+
+    server_name $domain;
+
+    root $WEB_ROOT;
+
+    location ^~ /.well-known/acme-challenge/ {
+        default_type text/plain;
+        try_files \$uri =404;
+    }
+
+    location / {
+        return 301 https://$domain\$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl;
+
+    server_name $domain;
+
+    root $WEB_ROOT;
+
+    index index.html;
+
+    ssl_certificate $ssl_dir/fullchain.cer;
+    ssl_certificate_key $ssl_dir/privkey.key;
+
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    ssl_session_cache shared:SkyVaultSSL:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+
+    server_tokens off;
+
+    add_header X-Content-Type-Options nosniff always;
+    add_header X-Frame-Options SAMEORIGIN always;
+    add_header Referrer-Policy strict-origin-when-cross-origin always;
+
+    location / {
+        try_files \$uri \$uri/ =404;
+    }
+
+    location ~ /\. {
+        deny all;
+    }
+}
+EOF
+
+    chmod 644 "$tmp" || return 1
+
+    mv -f "$tmp" "$NGINX_SITE" ||
+        return 1
+
+    reload_nginx
+}
+
+# ==========================================================
+# HTTPS 本机检查
+# ==========================================================
+
+check_https() {
+    local domain="\$1"
+
+    if ! curl -fsS \
+        --noproxy '*' \
+        --max-time 15 \
+        --resolve "$domain:443:127.0.0.1" \
+        "https://$domain/" \
+        -o /dev/null; then
+
+        error "HTTPS 网站本机访问检查失败。"
+        return 1
+    fi
+
+    success "HTTPS 网站本机访问正常。"
+}
+
+# ==========================================================
+# 网站部署
+# ==========================================================
+
+deploy_inner() {
+    local domain="\$1"
+
+    create_website || return 1
+
+    info "正在配置 HTTP 网站..."
+
+    write_http_config "$domain" ||
+        return 1
+
+    check_webroot "$domain" ||
+        return 1
+
+    issue_certificate "$domain" ||
+        return 1
+
+    info "正在配置 HTTPS 网站..."
+
+    write_https_config "$domain" ||
+        return 1
+
+    check_https "$domain" ||
+        return 1
+
+    save_state "$domain" ||
+        return 1
+
+    return 0
+}
+
+deploy_website() {
+    local domain
+    local old_domain
+
+    clear
+
+    echo -e "${BLUE}===== 部署 / 更新网站 =====${NC}"
+
+    old_domain=$(get_domain) || return 1
+
+    if [[ -n "$old_domain" ]]; then
+        info "当前域名：$old_domain"
+    fi
+
+    read -r -p "请输入网站域名: " domain ||
+        return 1
+
+    if [[ -z "$domain" ]]; then
+        domain="$old_domain"
+    fi
+
+    domain="${domain,,}"
+
+    if ! valid_domain "$domain"; then
+        error "域名格式错误。"
+        return 1
+    fi
+
+    if [[ -n "$old_domain" &&
+          "$old_domain" != "$domain" ]]; then
+
+        error "检测到已有其他域名。"
+        warn "为避免误覆盖，请先通过菜单移除原站点。"
+
+        return 1
+    fi
+
+    if [[ -z "$old_domain" ]]; then
+
+        if [[ -e "$NGINX_SITE" ||
+              -L "$NGINX_SITE" ||
+              -e "$NGINX_LINK" ||
+              -L "$NGINX_LINK" ||
+              -e "$WEB_ROOT" ||
+              -e "$SSL_ROOT" ]]; then
+
+            error "检测到已有同名站点或目录。"
+            warn "无法确认文件归属，已停止自动覆盖。"
+            warn "请先备份并检查现有网站。"
+
+            return 1
         fi
-
-        echo "--------------------------------------------------"
-    done
-
-    pause
-}
-
-# ==========================================================
-# 6. 修改节点
-# ==========================================================
-modify_config() {
-    clear
-    echo -e "${BLUE}[6] 修改节点${NC}"
-
-    LENGTH=$(jq '.inbounds | length' "$CONFIG_FILE")
-    if [ "$LENGTH" -eq 0 ]; then
-        echo -e "${YELLOW}暂无节点可修改。${NC}"
-        pause
-        return
     fi
 
-    for ((i=0; i<LENGTH; i++)); do
-        TAG=$(jq -r ".inbounds[$i].tag" "$CONFIG_FILE")
-        TYPE=$(jq -r ".inbounds[$i].type" "$CONFIG_FILE")
-        PORT=$(jq -r ".inbounds[$i].listen_port" "$CONFIG_FILE")
-        echo "$i) $TAG ($TYPE / 端口: $PORT)"
-    done
+    check_web_ports || return 1
 
-    read -p "请选择要修改的节点索引: " INDEX
-    if ! [[ "$INDEX" =~ ^[0-9]+$ ]] || [ "$INDEX" -ge "$LENGTH" ]; then
-        echo -e "${RED}无效索引。${NC}"
-        pause
-        return
+    init_website_env || return 1
+
+    check_dns "$domain" || return 1
+
+    install_acme || return 1
+
+    ensure_renewal || return 1
+
+    begin_transaction || {
+        error "备份失败，停止部署。"
+        return 1
+    }
+
+    if ! deploy_inner "$domain"; then
+        rollback_transaction || true
+        return 1
     fi
 
-    TYPE=$(jq -r ".inbounds[$INDEX].type" "$CONFIG_FILE")
-    OLD_TAG=$(jq -r ".inbounds[$INDEX].tag" "$CONFIG_FILE")
-    ENV_BAK=$(mktemp)
-    cp "$ENV_FILE" "$ENV_BAK" 2>/dev/null
+    commit_transaction
+
+    echo
+    echo -e "${GREEN}========================================${NC}"
+    echo -e "${GREEN}           网站部署完成${NC}"
+    echo -e "${GREEN}========================================${NC}"
+
+    echo "网站域名：$domain"
+    echo "访问地址：https://$domain"
+    echo "网站目录：$WEB_ROOT"
+    echo "证书目录：$SSL_ROOT/$domain"
+    echo "配置文件：$NGINX_SITE"
+    echo "备份目录：$TX_DIR"
 
-    backup_config
-
-    if [ "$TYPE" = "shadowsocks" ]; then
-        while true; do
-            CURRENT_TAG=$(jq -r ".inbounds[$INDEX].tag" "$CONFIG_FILE")
-
-            clear
-            echo -e "${BLUE}正在修改 Shadowsocks 2022 节点：$CURRENT_TAG${NC}"
-            echo "1) 修改节点标签"
-            echo "2) 修改端口"
-            echo "3) 修改密码"
-            echo "4) 修改加密方式"
-            echo "5) 查看当前配置"
-            echo "0) 保存并返回"
-            echo
-            read -p "请选择操作 [0-5]: " SS_CHOICE
-
-            case "$SS_CHOICE" in
-                1)
-                    read -p "请输入新的节点标签: " NEW_TAG
-                    if [ -z "$NEW_TAG" ]; then
-                        echo -e "${RED}标签不能为空。${NC}"
-                        pause
-                        continue
-                    fi
-
-                    if jq -e --arg tag "$NEW_TAG" --arg old "$CURRENT_TAG" '.inbounds[]? | select(.tag == $tag and .tag != $old)' "$CONFIG_FILE" >/dev/null; then
-                        echo -e "${RED}该标签已存在。${NC}"
-                        pause
-                        continue
-                    fi
-
-                    TMP=$(mktemp)
-                    jq --arg tag "$NEW_TAG" ".inbounds[$INDEX].tag = \$tag" "$CONFIG_FILE" > "$TMP" && mv "$TMP" "$CONFIG_FILE"
-
-                    echo -e "${GREEN}标签已修改。${NC}"
-                    pause
-                    ;;
-
-                2)
-                    read -p "请输入新端口: " NEW_PORT
-                    if ! valid_port "$NEW_PORT"; then
-                        echo -e "${RED}端口无效。${NC}"
-                        pause
-                        continue
-                    fi
-
-                    if jq -e --argjson port "$NEW_PORT" --argjson idx "$INDEX" '.inbounds | to_entries[] | select(.key != $idx and .value.listen_port == $port)' "$CONFIG_FILE" >/dev/null 2>&1; then
-                        echo -e "${RED}端口已被其他节点占用。${NC}"
-                        pause
-                        continue
-                    fi
-
-                    TMP=$(mktemp)
-                    jq --argjson port "$NEW_PORT" ".inbounds[$INDEX].listen_port = \$port" "$CONFIG_FILE" > "$TMP" && mv "$TMP" "$CONFIG_FILE"
-
-                    echo -e "${GREEN}端口已修改。${NC}"
-                    pause
-                    ;;
-
-                3)
-                    echo "请选择密码修改方式："
-                    echo "1) 随机生成安全密码"
-                    echo "2) 自定义输入密码"
-                    read -p "请选择 [1-2]: " PASS_CHOICE
-
-                    if [ "$PASS_CHOICE" = "1" ]; then
-                        METHOD=$(jq -r ".inbounds[$INDEX].method" "$CONFIG_FILE")
-                        if [ "$METHOD" = "2022-blake3-aes-128-gcm" ]; then
-                            NEW_PASS=$(sing-box generate rand --base64 16 2>/dev/null || openssl rand -base64 16)
-                        else
-                            NEW_PASS=$(sing-box generate rand --base64 32 2>/dev/null || openssl rand -base64 32)
-                        fi
-                    elif [ "$PASS_CHOICE" = "2" ]; then
-                        read -p "请输入自定义密码: " NEW_PASS
-                        if [ -z "$NEW_PASS" ]; then
-                            echo -e "${RED}密码不能为空。${NC}"
-                            pause
-                            continue
-                        fi
-                    else
-                        echo -e "${RED}无效选择。${NC}"
-                        pause
-                        continue
-                    fi
-
-                    TMP=$(mktemp)
-                    jq --arg pass "$NEW_PASS" ".inbounds[$INDEX].password = \$pass" "$CONFIG_FILE" > "$TMP" && mv "$TMP" "$CONFIG_FILE"
-
-                    echo -e "${GREEN}密码已修改。${NC}"
-                    echo -e "${YELLOW}新密码：$NEW_PASS${NC}"
-                    pause
-                    ;;
-
-                4)
-                    echo "请选择新的加密方式："
-                    echo "1) 2022-blake3-aes-128-gcm"
-                    echo "2) 2022-blake3-aes-256-gcm"
-                    echo "3) 2022-blake3-chacha20-poly1305"
-                    read -p "请选择 [1-3]: " METHOD_CHOICE
-
-                    case "$METHOD_CHOICE" in
-                        1) NEW_METHOD="2022-blake3-aes-128-gcm" ;;
-                        2) NEW_METHOD="2022-blake3-aes-256-gcm" ;;
-                        3) NEW_METHOD="2022-blake3-chacha20-poly1305" ;;
-                        *)
-                            echo -e "${RED}无效选择。${NC}"
-                            pause
-                            continue
-                            ;;
-                    esac
-
-                    echo -e "${YELLOW}注意：修改加密方式后，建议同时重置密码，以保证密钥长度匹配。${NC}"
-                    read -p "是否自动生成匹配长度的新密码？(y/n): " RESET_MATCH_PASS
-
-                    if [ "$RESET_MATCH_PASS" = "y" ]; then
-                        if [ "$NEW_METHOD" = "2022-blake3-aes-128-gcm" ]; then
-                            NEW_PASS=$(sing-box generate rand --base64 16 2>/dev/null || openssl rand -base64 16)
-                        else
-                            NEW_PASS=$(sing-box generate rand --base64 32 2>/dev/null || openssl rand -base64 32)
-                        fi
-
-                        TMP=$(mktemp)
-                        jq --arg method "$NEW_METHOD" --arg pass "$NEW_PASS" \
-                            ".inbounds[$INDEX].method = \$method | .inbounds[$INDEX].password = \$pass" \
-                            "$CONFIG_FILE" > "$TMP" && mv "$TMP" "$CONFIG_FILE"
-
-                        echo -e "${GREEN}加密方式与密码已修改。${NC}"
-                        echo -e "${YELLOW}新密码：$NEW_PASS${NC}"
-                    else
-                        TMP=$(mktemp)
-                        jq --arg method "$NEW_METHOD" ".inbounds[$INDEX].method = \$method" "$CONFIG_FILE" > "$TMP" && mv "$TMP" "$CONFIG_FILE"
-
-                        echo -e "${GREEN}加密方式已修改。${NC}"
-                    fi
-
-                    pause
-                    ;;
-
-                5)
-                    clear
-                    echo -e "${BLUE}当前 Shadowsocks 节点配置：${NC}"
-                    jq ".inbounds[$INDEX]" "$CONFIG_FILE"
-                    pause
-                    ;;
-
-                0)
-                    break
-                    ;;
-
-                *)
-                    echo -e "${RED}输入错误。${NC}"
-                    sleep 1
-                    ;;
-            esac
-        done
-
-    elif [ "$TYPE" = "vless" ]; then
-        while true; do
-            clear
-            CURRENT_TAG=$(jq -r ".inbounds[$INDEX].tag" "$CONFIG_FILE")
-            CURRENT_SAFE_TAG=$(safe_var_name "$CURRENT_TAG")
-
-            echo -e "${BLUE}正在修改 VLESS-REALITY 节点：$CURRENT_TAG${NC}"
-            echo "1) 修改节点标签"
-            echo "2) 修改 UUID"
-            echo "3) 修改 Short ID"
-            echo "4) 重新生成 Reality 密钥对"
-            echo "5) 查看当前配置"
-            echo "0) 保存并返回"
-            echo
-            read -p "请选择操作 [0-5]: " VL_CHOICE
-
-            case "$VL_CHOICE" in
-                1)
-                    read -p "请输入新的节点标签: " NEW_TAG
-                    if [ -z "$NEW_TAG" ]; then
-                        echo -e "${RED}标签不能为空。${NC}"
-                        pause
-                        continue
-                    fi
-
-                    if jq -e --arg tag "$NEW_TAG" --arg old "$CURRENT_TAG" '.inbounds[]? | select(.tag == $tag and .tag != $old)' "$CONFIG_FILE" >/dev/null; then
-                        echo -e "${RED}该标签已存在。${NC}"
-                        pause
-                        continue
-                    fi
-
-                    NEW_SAFE_TAG=$(safe_var_name "$NEW_TAG")
-
-                    eval OLD_PUB="\$${CURRENT_SAFE_TAG}_PUBLIC_KEY"
-                    eval OLD_SID="\$${CURRENT_SAFE_TAG}_SHORT_ID"
-
-                    TMP=$(mktemp)
-                    jq --arg tag "$NEW_TAG" ".inbounds[$INDEX].tag = \$tag" "$CONFIG_FILE" > "$TMP" && mv "$TMP" "$CONFIG_FILE"
-
-                    sed -i "/^${CURRENT_SAFE_TAG}_PUBLIC_KEY=/d" "$ENV_FILE"
-                    sed -i "/^${CURRENT_SAFE_TAG}_SHORT_ID=/d" "$ENV_FILE"
-
-                    [ -n "$OLD_PUB" ] && echo "${NEW_SAFE_TAG}_PUBLIC_KEY=\"$OLD_PUB\"" >> "$ENV_FILE"
-                    [ -n "$OLD_SID" ] && echo "${NEW_SAFE_TAG}_SHORT_ID=\"$OLD_SID\"" >> "$ENV_FILE"
-
-                    echo -e "${GREEN}标签已修改，并同步环境变量。${NC}"
-                    pause
-                    ;;
-
-                2)
-                    echo "请选择 UUID 修改方式："
-                    echo "1) 随机生成 UUID"
-                    echo "2) 自定义输入 UUID"
-                    read -p "请选择 [1-2]: " UUID_CHOICE
-
-                    if [ "$UUID_CHOICE" = "1" ]; then
-                        NEW_UUID=$(sing-box generate uuid)
-                    elif [ "$UUID_CHOICE" = "2" ]; then
-                        read -p "请输入自定义 UUID: " NEW_UUID
-                        if [ -z "$NEW_UUID" ]; then
-                            echo -e "${RED}UUID 不能为空。${NC}"
-                            pause
-                            continue
-                        fi
-
-                        if ! valid_uuid_format "$NEW_UUID"; then
-                            echo -e "${RED}UUID 格式不正确。${NC}"
-                            pause
-                            continue
-                        fi
-                    else
-                        echo -e "${RED}无效选择。${NC}"
-                        pause
-                        continue
-                    fi
-
-                    TMP=$(mktemp)
-                    jq --arg uuid "$NEW_UUID" ".inbounds[$INDEX].users[0].uuid = \$uuid" "$CONFIG_FILE" > "$TMP" && mv "$TMP" "$CONFIG_FILE"
-
-                    echo -e "${GREEN}UUID 已修改。${NC}"
-                    echo -e "${YELLOW}新 UUID：$NEW_UUID${NC}"
-                    pause
-                    ;;
-
-                3)
-                    echo "请选择 Short ID 修改方式："
-                    echo "1) 随机生成 Short ID"
-                    echo "2) 自定义输入 Short ID"
-                    read -p "请选择 [1-2]: " SID_CHOICE
-
-                    if [ "$SID_CHOICE" = "1" ]; then
-                        NEW_SID=$(openssl rand -hex 8)
-                    elif [ "$SID_CHOICE" = "2" ]; then
-                        read -p "请输入自定义 Short ID，建议 hex，长度 2-16 字节: " NEW_SID
-                        if [ -z "$NEW_SID" ]; then
-                            echo -e "${RED}Short ID 不能为空。${NC}"
-                            pause
-                            continue
-                        fi
-
-                        if ! valid_hex_string "$NEW_SID"; then
-                            echo -e "${RED}Short ID 必须是十六进制字符串。${NC}"
-                            pause
-                            continue
-                        fi
-
-                        SID_LEN=${#NEW_SID}
-                        if [ "$SID_LEN" -lt 2 ] || [ "$SID_LEN" -gt 32 ]; then
-                            echo -e "${RED}Short ID 长度建议为 2-32 个 hex 字符。${NC}"
-                            pause
-                            continue
-                        fi
-                    else
-                        echo -e "${RED}无效选择。${NC}"
-                        pause
-                        continue
-                    fi
-
-                    TMP=$(mktemp)
-                    jq --arg sid "$NEW_SID" ".inbounds[$INDEX].tls.reality.short_id = [\$sid]" "$CONFIG_FILE" > "$TMP" && mv "$TMP" "$CONFIG_FILE"
-
-                    sed -i "/^${CURRENT_SAFE_TAG}_SHORT_ID=/d" "$ENV_FILE"
-                    echo "${CURRENT_SAFE_TAG}_SHORT_ID=\"$NEW_SID\"" >> "$ENV_FILE"
-
-                    echo -e "${GREEN}Short ID 已修改。${NC}"
-                    echo -e "${YELLOW}新 Short ID：$NEW_SID${NC}"
-                    pause
-                    ;;
-
-                4)
-                    read -p "确认重新生成 Reality 密钥对？客户端 PublicKey 会变化。(y/n): " CONFIRM_KEY
-                    [ "$CONFIRM_KEY" != "y" ] && continue
-
-                    KEYPAIR=$(sing-box generate reality-keypair)
-                    NEW_PRIVATE_KEY=$(echo "$KEYPAIR" | grep -i "PrivateKey" | awk '{print $2}')
-                    NEW_PUBLIC_KEY=$(echo "$KEYPAIR" | grep -i "PublicKey" | awk '{print $2}')
-
-                    if [ -z "$NEW_PRIVATE_KEY" ] || [ -z "$NEW_PUBLIC_KEY" ]; then
-                        echo -e "${RED}Reality 密钥生成失败。${NC}"
-                        pause
-                        continue
-                    fi
-
-                    TMP=$(mktemp)
-                    jq --arg private_key "$NEW_PRIVATE_KEY" ".inbounds[$INDEX].tls.reality.private_key = \$private_key" "$CONFIG_FILE" > "$TMP" && mv "$TMP" "$CONFIG_FILE"
-
-                    sed -i "/^${CURRENT_SAFE_TAG}_PUBLIC_KEY=/d" "$ENV_FILE"
-                    echo "${CURRENT_SAFE_TAG}_PUBLIC_KEY=\"$NEW_PUBLIC_KEY\"" >> "$ENV_FILE"
-
-                    echo -e "${GREEN}Reality 密钥对已重新生成。${NC}"
-                    echo -e "${YELLOW}新 PublicKey：$NEW_PUBLIC_KEY${NC}"
-                    pause
-                    ;;
-
-                5)
-                    clear
-                    echo -e "${BLUE}当前 VLESS-REALITY 节点配置：${NC}"
-                    jq ".inbounds[$INDEX]" "$CONFIG_FILE"
-
-                    eval PUB_KEY="\$${CURRENT_SAFE_TAG}_PUBLIC_KEY"
-                    eval SID="\$${CURRENT_SAFE_TAG}_SHORT_ID"
-
-                    echo
-                    echo -e "${YELLOW}环境文件记录：${NC}"
-                    echo "PublicKey: ${PUB_KEY:-未找到}"
-                    echo "ShortID: ${SID:-未找到}"
-                    pause
-                    ;;
-
-                0)
-                    break
-                    ;;
-
-                *)
-                    echo -e "${RED}输入错误。${NC}"
-                    sleep 1
-                    ;;
-            esac
-        done
-    else
-        echo -e "${RED}暂不支持修改该类型节点：$TYPE${NC}"
-        pause
-        return
-    fi
-
-    cleanup_legacy_inbound_fields
-
-    if ! restart_singbox_checked; then
-        echo -e "${RED}修改后配置无效，正在回滚。${NC}"
-        BAK=$(latest_backup_file)
-        [ -n "$BAK" ] && cp "$BAK" "$CONFIG_FILE"
-
-        if [ -f "$ENV_BAK" ]; then
-            cp "$ENV_BAK" "$ENV_FILE"
-        fi
-
-        systemctl restart sing-box >/dev/null 2>&1
-        rm -f "$ENV_BAK"
-        pause
-        return
-    fi
-
-    rm -f "$ENV_BAK"
-
-    echo -e "${GREEN}节点修改已保存，sing-box 已重启生效。${NC}"
-    pause
-}
-
-# ==========================================================
-# 7. 删除节点
-# ==========================================================
-delete_config() {
-    clear
-    echo -e "${BLUE}[7] 删除节点${NC}"
-
-    LENGTH=$(jq '.inbounds | length' "$CONFIG_FILE")
-    if [ "$LENGTH" -eq 0 ]; then
-        echo -e "${YELLOW}暂无节点。${NC}"
-        pause
-        return
-    fi
-
-    for ((i=0; i<LENGTH; i++)); do
-        TAG=$(jq -r ".inbounds[$i].tag" "$CONFIG_FILE")
-        TYPE=$(jq -r ".inbounds[$i].type" "$CONFIG_FILE")
-        echo "$i) $TAG ($TYPE)"
-    done
-
-    read -p "请输入要删除的索引: " DEL_INDEX
-    if ! [[ "$DEL_INDEX" =~ ^[0-9]+$ ]] || [ "$DEL_INDEX" -ge "$LENGTH" ]; then
-        echo -e "${RED}无效索引。${NC}"
-        pause
-        return
-    fi
-
-    TARGET_TAG=$(jq -r ".inbounds[$DEL_INDEX].tag" "$CONFIG_FILE")
-    SAFE_TAG=$(safe_var_name "$TARGET_TAG")
-
-    read -p "确认删除 [$TARGET_TAG]？(y/n): " CONFIRM
-    [ "$CONFIRM" != "y" ] && return
-
-    backup_config
-    ENV_BAK=$(mktemp)
-    cp "$ENV_FILE" "$ENV_BAK" 2>/dev/null
-
-    TMP=$(mktemp)
-    jq --arg tag "$TARGET_TAG" 'del(.inbounds[] | select(.tag == $tag))' "$CONFIG_FILE" > "$TMP" && mv "$TMP" "$CONFIG_FILE"
-
-    sed -i "/^${SAFE_TAG}_PUBLIC_KEY=/d" "$ENV_FILE"
-    sed -i "/^${SAFE_TAG}_SHORT_ID=/d" "$ENV_FILE"
-
-    if ! restart_singbox_checked; then
-        echo -e "${RED}删除后配置异常，正在回滚。${NC}"
-        BAK=$(latest_backup_file)
-        [ -n "$BAK" ] && cp "$BAK" "$CONFIG_FILE"
-        [ -f "$ENV_BAK" ] && cp "$ENV_BAK" "$ENV_FILE"
-        systemctl restart sing-box >/dev/null 2>&1
-        rm -f "$ENV_BAK"
-        pause
-        return
-    fi
-
-    rm -f "$ENV_BAK"
-
-    echo -e "${GREEN}节点已删除。${NC}"
-    pause
-}
-
-# ==========================================================
-# 8. 一键彻底卸载
-# ==========================================================
-purge_uninstall() {
-    clear
-    echo -e "${RED}=================================================="
-    echo -e "       危险：即将彻底卸载所有相关环境"
-    echo -e "==================================================${NC}"
-    echo -e "${YELLOW}将删除以下内容：${NC}"
-    echo " - sing-box 核心、服务、配置、日志、运行目录"
-    echo " - Shadowsocks / VLESS-Reality 节点配置"
-    echo " - SkyVault Drive 伪装网站目录"
-    echo " - Nginx 及其所有配置、日志、缓存、运行目录"
-    echo " - acme.sh 证书工具、证书、账号数据"
-    echo " - acme.sh 自动续订 cron / systemd timer 残留"
-    echo " - /usr/local/bin/sk 快捷命令"
-    echo " - 当前脚本文件本身"
     echo
 
-    read -p "确认彻底卸载？输入 y 确认，其他任意键取消: " CONFIRM
-    if [ "$CONFIRM" != "y" ]; then
-        echo -e "${YELLOW}已取消卸载。${NC}"
-        pause
-        return
+    check_renewal || true
+}
+
+# ==========================================================
+# 网站运行状态
+# ==========================================================
+
+show_status() {
+    local domain
+    local cert
+
+    clear
+
+    domain=$(get_domain) || domain=""
+
+    echo -e "${BLUE}========================================"
+    echo -e "           SkyVault 网站状态"
+    echo -e "========================================${NC}"
+
+    echo "脚本版本：$VERSION"
+    echo "当前域名：${domain:-尚未部署}"
+
+    echo
+
+    if command -v nginx >/dev/null 2>&1; then
+
+        nginx -v 2>&1
+
+        if systemctl is-active --quiet nginx; then
+            success "Nginx：运行中"
+        else
+            warn "Nginx：未运行"
+        fi
+
+    else
+        warn "Nginx：未安装"
     fi
 
-    echo -e "${YELLOW}正在停止相关服务和进程...${NC}"
+    if command -v crontab >/dev/null 2>&1; then
 
-    systemctl stop sing-box >/dev/null 2>&1
-    systemctl disable sing-box >/dev/null 2>&1
-    systemctl stop nginx >/dev/null 2>&1
-    systemctl disable nginx >/dev/null 2>&1
+        if systemctl is-active --quiet cron; then
+            success "cron：运行中"
+        else
+            warn "cron：未运行"
+        fi
 
-    pkill -f "sing-box" >/dev/null 2>&1
-    pkill -f "nginx" >/dev/null 2>&1
-    pkill -f "acme.sh" >/dev/null 2>&1
+    else
+        warn "cron：未安装"
+    fi
 
-    echo -e "${YELLOW}正在删除 sing-box 核心、服务、配置、日志...${NC}"
+    if [[ -x "$ACME_BIN" ]]; then
+        success "acme.sh：已安装"
+        "$ACME_BIN" --version || true
+    else
+        warn "acme.sh：未安装"
+    fi
 
-    rm -f /etc/systemd/system/sing-box.service
-    rm -f /usr/lib/systemd/system/sing-box.service
-    rm -f /lib/systemd/system/sing-box.service
-    rm -f /etc/systemd/system/multi-user.target.wants/sing-box.service
+    echo
 
-    rm -f /usr/local/bin/sing-box
-    rm -f /usr/bin/sing-box
+    if [[ -n "$domain" ]] &&
+        valid_domain "$domain"; then
 
-    rm -rf /etc/sing-box
-    rm -rf /var/lib/sing-box
-    rm -rf /var/log/sing-box
-    rm -rf /run/sing-box
-    rm -rf /tmp/sing-box*
-    rm -rf /tmp/singbox*
+        cert="$SSL_ROOT/$domain/fullchain.cer"
 
-    if command -v dpkg >/dev/null 2>&1; then
-        if dpkg -l 2>/dev/null | grep -qE '^ii\s+sing-box'; then
-            apt-get purge -y sing-box >/dev/null 2>&1
-            apt-get autoremove -y >/dev/null 2>&1
+        if [[ -s "$cert" ]]; then
+
+            echo -e "${PURPLE}证书信息：${NC}"
+
+            openssl x509 \
+                -in "$cert" \
+                -noout \
+                -subject \
+                -issuer \
+                -dates || true
+
+            echo
+
+            if openssl x509 \
+                -in "$cert" \
+                -noout \
+                -checkend 2592000 \
+                >/dev/null 2>&1; then
+
+                success "证书有效期超过 30 天。"
+
+            elif openssl x509 \
+                -in "$cert" \
+                -noout \
+                -checkend 0 \
+                >/dev/null 2>&1; then
+
+                warn "证书将在 30 天内过期。"
+
+            else
+                error "证书已失效或无法读取。"
+            fi
+
+        else
+            warn "尚未找到证书。"
         fi
     fi
 
-    echo -e "${YELLOW}正在删除 SkyVault Drive 网站目录...${NC}"
+    echo
 
-    rm -rf "$WEB_ROOT"
-    rm -rf /var/www/skyvault-drive
-    rm -rf /var/www/skyvault
+    check_renewal || true
+}
 
-    echo -e "${YELLOW}正在删除 Nginx 站点配置与 SSL 证书目录...${NC}"
+# ==========================================================
+# 手动检查续签
+# ==========================================================
 
-    rm -f "$NGINX_SITE"
-    rm -f "$NGINX_LINK"
-    rm -f /etc/nginx/sites-available/skyvault
-    rm -f /etc/nginx/sites-enabled/skyvault
-    rm -f /etc/nginx/sites-available/default
-    rm -f /etc/nginx/sites-enabled/default
+renew_certificate() {
+    local domain
+    local result=0
 
-    rm -rf /etc/nginx/ssl
+    domain=$(get_domain) || return 1
 
-    echo -e "${YELLOW}正在卸载 Nginx 并清理残留...${NC}"
-
-    if command -v apt-get >/dev/null 2>&1; then
-        apt-get purge -y nginx nginx-common nginx-core nginx-full nginx-light >/dev/null 2>&1
-        apt-get autoremove -y >/dev/null 2>&1
+    if ! valid_domain "$domain"; then
+        error "尚未部署有效网站。"
+        return 1
     fi
 
-    rm -rf /etc/nginx
-    rm -rf /var/log/nginx
-    rm -rf /var/cache/nginx
-    rm -rf /var/lib/nginx
-    rm -rf /run/nginx
-    rm -f /run/nginx.pid
-
-    echo -e "${YELLOW}正在卸载 acme.sh、证书、账号数据、续订任务...${NC}"
-
-    if [ -f "$HOME/.acme.sh/acme.sh" ]; then
-        "$HOME/.acme.sh/acme.sh" --uninstall >/dev/null 2>&1
+    if [[ ! -x "$ACME_BIN" ]]; then
+        error "acme.sh 未安装。"
+        return 1
     fi
 
-    rm -rf "$HOME/.acme.sh"
-    rm -rf /root/.acme.sh
-
-    if command -v crontab >/dev/null 2>&1; then
-        crontab -l 2>/dev/null | grep -v 'acme.sh' | grep -v '.acme.sh' | crontab - 2>/dev/null
+    if ! systemctl is-active --quiet nginx; then
+        error "Nginx 服务未运行。"
+        return 1
     fi
 
-    rm -f /etc/cron.d/acme.sh
-    rm -f /etc/cron.daily/acme.sh
-    rm -f /etc/cron.hourly/acme.sh
-    rm -f /etc/cron.weekly/acme.sh
-    rm -f /etc/cron.monthly/acme.sh
+    check_webroot "$domain" || return 1
 
-    systemctl stop acme.sh.timer >/dev/null 2>&1
-    systemctl disable acme.sh.timer >/dev/null 2>&1
-    systemctl stop acme.sh.service >/dev/null 2>&1
-    systemctl disable acme.sh.service >/dev/null 2>&1
+    info "正在检查证书续签..."
 
-    rm -f /etc/systemd/system/acme.sh.timer
-    rm -f /etc/systemd/system/acme.sh.service
-    rm -f /usr/lib/systemd/system/acme.sh.timer
-    rm -f /usr/lib/systemd/system/acme.sh.service
-    rm -f /lib/systemd/system/acme.sh.timer
-    rm -f /lib/systemd/system/acme.sh.service
+    "$ACME_BIN" \
+        --renew \
+        -d "$domain" \
+        --ecc ||
+        result=$?
 
-    echo -e "${YELLOW}正在清理脚本快捷命令和自身文件...${NC}"
+    case "$result" in
+        0)
+            success "续签命令执行成功。"
+            ;;
 
-    rm -f /usr/local/bin/sk
+        2)
+            info "证书尚未到续签时间。"
+            ;;
 
-    if [ -n "$SCRIPT_PATH" ] && [ -f "$SCRIPT_PATH" ]; then
-        rm -f "$SCRIPT_PATH"
+        *)
+            error "证书续签失败，退出码：$result"
+            return 1
+            ;;
+    esac
+
+    verify_certificate \
+        "$domain" \
+        "$SSL_ROOT/$domain/fullchain.cer" \
+        "$SSL_ROOT/$domain/privkey.key" ||
+        return 1
+
+    reload_nginx || return 1
+
+    success "证书检查完成。"
+}
+
+# ==========================================================
+# 查看日志
+# ==========================================================
+
+show_logs() {
+    clear
+
+    echo "1) 查看 Nginx 服务日志"
+    echo "2) 查看 Nginx 错误日志"
+    echo "3) 查看 cron 服务日志"
+    echo "4) 查看 acme.sh 证书列表"
+    echo "0) 返回"
+
+    local choice
+
+    read -r -p "请选择: " choice ||
+        return 1
+
+    case "$choice" in
+
+        1)
+            journalctl \
+                -u nginx \
+                --no-pager \
+                -n 80
+            ;;
+
+        2)
+            if [[ -f /var/log/nginx/error.log ]]; then
+                tail -n 80 /var/log/nginx/error.log
+            else
+                warn "日志文件不存在。"
+            fi
+            ;;
+
+        3)
+            journalctl \
+                -u cron \
+                --no-pager \
+                -n 80
+            ;;
+
+        4)
+            if [[ -x "$ACME_BIN" ]]; then
+                "$ACME_BIN" --list
+            else
+                warn "acme.sh 尚未安装。"
+            fi
+            ;;
+
+        0)
+            return 0
+            ;;
+
+        *)
+            error "无效选项。"
+            ;;
+    esac
+}
+
+# ==========================================================
+# 手动备份
+# ==========================================================
+
+manual_backup() {
+    if ! begin_transaction; then
+        error "备份失败。"
+        return 1
     fi
 
-    rm -f /root/skybox.sh
-    rm -f /root/sk.sh
-    rm -f /root/singbox.sh
-    rm -f /root/sing-box.sh
-    rm -f /root/sb.sh
+    TX_ACTIVE=0
 
-    echo -e "${YELLOW}正在刷新 systemd 状态...${NC}"
+    success "当前配置备份完成。"
+    info "备份路径：$TX_DIR"
 
-    systemctl daemon-reload >/dev/null 2>&1
-    systemctl reset-failed >/dev/null 2>&1
+    warn "备份中可能包含证书私钥，请勿公开分享。"
+}
 
-    echo -e "${GREEN}所有相关环境已彻底卸载。${NC}"
-    echo -e "${GREEN}sing-box 配置、Nginx、证书、自动续订任务、脚本本体均已清理。${NC}"
+# ==========================================================
+# 安全移除本站点
+# ==========================================================
 
-    exit 0
+remove_website() {
+    local domain
+    local answer
+
+    clear
+
+    domain=$(get_domain) || return 1
+
+    if ! valid_domain "$domain"; then
+        error "未找到本脚本管理的有效站点。"
+        return 1
+    fi
+
+    if ! jq -e '.managed == true' \
+        "$STATE_FILE" >/dev/null 2>&1; then
+
+        error "无法确认站点归属。"
+        return 1
+    fi
+
+    if [[ -L "$WEB_ROOT" ||
+          -L "$SSL_ROOT" ||
+          -L "$NGINX_SITE" ]]; then
+
+        error "检测到异常符号链接，已停止删除。"
+        return 1
+    fi
+
+    if [[ -L "$NGINX_LINK" ]] &&
+        [[ "$(readlink "$NGINX_LINK")" != "$NGINX_SITE" ]]; then
+
+        error "Nginx 站点链接指向其他配置。"
+        return 1
+    fi
+
+    echo -e "${RED}========================================"
+    echo -e "           安全移除网站"
+    echo -e "========================================${NC}"
+
+    echo "当前域名：$domain"
+    echo
+    echo "将移除："
+    echo " - 本站 Nginx 配置"
+    echo " - 本站 Nginx 启用链接"
+    echo " - 本站默认首页"
+    echo " - 本站部署的证书副本"
+    echo
+    echo "不会移除："
+    echo " - 其他 Nginx 站点"
+    echo " - Nginx 软件包"
+    echo " - cron 服务"
+    echo " - acme.sh 工具和其他证书"
+    echo " - sing-box 或其他服务"
+    echo " - 历史备份"
+    echo
+
+    read -r -p "请输入当前域名确认删除: " answer ||
+        return 1
+
+    if [[ "$answer" != "$domain" ]]; then
+        warn "确认内容不匹配，已取消。"
+        return 1
+    fi
+
+    begin_transaction || return 1
+
+    if ! rm -f -- "$NGINX_LINK" "$NGINX_SITE"; then
+        rollback_transaction || true
+        return 1
+    fi
+
+    if ! reload_nginx; then
+        rollback_transaction || true
+        return 1
+    fi
+
+    if [[ -x "$ACME_BIN" ]]; then
+
+        if ! "$ACME_BIN" \
+            --remove \
+            -d "$domain" \
+            --ecc; then
+
+            warn "未能移除本站证书续签记录。"
+            warn "请稍后手动检查 acme.sh。"
+        fi
+    fi
+
+    if ! rm -f -- "$WEB_ROOT/index.html"; then
+        error "首页文件删除失败。"
+        rollback_transaction || true
+        return 1
+    fi
+
+    if [[ "$SSL_ROOT" == "/etc/nginx/ssl/skyvault-web" ]]; then
+        if ! rm -rf -- "$SSL_ROOT/$domain"; then
+            error "证书副本删除失败。"
+            rollback_transaction || true
+            return 1
+        fi
+    fi
+
+    rmdir "$WEB_ROOT/.well-known/acme-challenge" \
+        2>/dev/null || true
+
+    rmdir "$WEB_ROOT/.well-known" \
+        2>/dev/null || true
+
+    rmdir "$WEB_ROOT" \
+        2>/dev/null || true
+
+    rmdir "$SSL_ROOT" \
+        2>/dev/null || true
+
+    local tmp
+
+    tmp=$(mktemp "$APP_DIR/.state.XXXXXXXX") || {
+        rollback_transaction || true
+        return 1
+    }
+
+    if ! printf '{}\n' > "$tmp" ||
+        ! mv -f "$tmp" "$STATE_FILE"; then
+
+        rm -f "$tmp"
+        rollback_transaction || true
+        return 1
+    fi
+
+    commit_transaction
+
+    success "本站点已移除。"
+    info "其他网站和系统服务均已保留。"
+    info "历史备份：$TX_DIR"
 }
 
 # ==========================================================
 # 主菜单
 # ==========================================================
-while true; do
-    if ! init_env; then
-        echo -e "${RED}初始化环境失败，请先修复系统依赖或 APT 源问题。${NC}"
+
+main_menu() {
+    local choice
+    local domain
+
+    while true; do
+
+        clear
+
+        domain=$(get_domain) || domain=""
+
+        echo -e "${BLUE}=================================================="
+        echo -e "         SkyVault Website Manager v$VERSION"
+        echo -e "==================================================${NC}"
+
+        echo
+
+        echo -e " 当前域名：${GREEN}${domain:-尚未部署}${NC}"
+
+        if command -v nginx >/dev/null 2>&1; then
+
+            if systemctl is-active --quiet nginx; then
+
+                echo -e " Nginx：${GREEN}运行中${NC}"
+
+            else
+
+                echo -e " Nginx：${RED}未运行${NC}"
+            fi
+
+        else
+            echo -e " Nginx：${YELLOW}未安装${NC}"
+        fi
+
+        if systemctl is-active --quiet cron; then
+
+            echo -e " cron：${GREEN}运行中${NC}"
+
+        else
+
+            echo -e " cron：${YELLOW}未运行或未安装${NC}"
+        fi
+
+        echo
+        echo -e "${BLUE}--------------------------------------------------${NC}"
+
+        echo -e " ${GREEN}1)${NC} 检查 / 修复网站依赖"
+        echo -e " ${GREEN}2)${NC} 安装 / 检查 acme.sh"
+        echo -e " ${GREEN}3)${NC} 部署 / 更新 SkyVault HTTPS 网站"
+        echo -e " ${YELLOW}4)${NC} 查看网站及证书状态"
+        echo -e " ${YELLOW}5)${NC} 检查 / 修复自动续签任务"
+        echo -e " ${YELLOW}6)${NC} 手动检查证书续签"
+        echo -e " ${PURPLE}7)${NC} 查看服务日志"
+        echo -e " ${PURPLE}8)${NC} 手动备份网站配置"
+        echo -e " ${BLUE}9)${NC} 检查并重载 Nginx"
+        echo -e " ${RED}10)${NC} 安全移除本站点"
+        echo -e " 0) 退出"
+
+        echo -e "${BLUE}==================================================${NC}"
+
+        if ! read -r -p "请选择操作 [0-10]: " choice; then
+            echo
+            exit 0
+        fi
+
+        case "$choice" in
+
+            1)
+                init_website_env || error "依赖检查失败。"
+                ;;
+
+            2)
+                if init_website_env; then
+                    install_acme && ensure_renewal
+                fi
+                ;;
+
+            3)
+                deploy_website || error "部署未完成。"
+                ;;
+
+            4)
+                show_status
+                ;;
+
+            5)
+                if init_website_env; then
+                    ensure_renewal
+                fi
+                ;;
+
+            6)
+                renew_certificate
+                ;;
+
+            7)
+                show_logs
+                ;;
+
+            8)
+                manual_backup
+                ;;
+
+            9)
+                if command -v nginx >/dev/null 2>&1; then
+
+                    if reload_nginx; then
+                        success "Nginx 配置正常，重载完成。"
+                    fi
+
+                else
+                    error "Nginx 尚未安装。"
+                fi
+                ;;
+
+            10)
+                remove_website
+                ;;
+
+            0)
+                clear
+                exit 0
+                ;;
+
+            *)
+                error "无效选项。"
+                sleep 1
+                continue
+                ;;
+        esac
+
+        echo
         pause
-        continue
-    fi
+    done
+}
 
-    clear
-    echo -e "${BLUE}=================================================="
-    echo -e "        SkyVault Drive 高级交互式菜单"
-    echo -e "==================================================${NC}"
-    echo -e " ${GREEN}1)${NC} 安装 / 更新 sing-box 核心"
-    echo -e " ${GREEN}2)${NC} 添加 Shadowsocks 2022 节点"
-    echo -e " ${GREEN}3)${NC} 部署 / 更新 SkyVault Drive 伪装网站 + SSL"
-    echo -e " ${GREEN}4)${NC} 添加 VLESS-REALITY 节点，自偷第 3 步伪装站"
-    echo -e " ${YELLOW}5)${NC} 查看节点配置与分享链接"
-    echo -e " ${BLUE}6)${NC} 修改现有节点"
-    echo -e " ${PURPLE}7)${NC} 删除节点"
-    echo -e " ${RED}8)${NC} 一键彻底卸载所有环境并删除脚本"
-    echo -e " 0) 退出"
-    echo -e "${BLUE}==================================================${NC}"
+# ==========================================================
+# 启动
+# ==========================================================
 
-    read -p "请选择操作 [0-8]: " CHOICE
+check_system
 
-    case "$CHOICE" in
-        1) install_singbox ;;
-        2) add_ss2022 ;;
-        3) deploy_website ;;
-        4) add_vless_reality ;;
-        5) view_configs ;;
-        6) modify_config ;;
-        7) delete_config ;;
-        8) purge_uninstall ;;
-        0) clear; exit 0 ;;
-        *) echo -e "${RED}输入错误。${NC}"; sleep 1 ;;
-    esac
-done
+if ! init_base; then
+    error "基础环境初始化失败。"
+    exit 1
+fi
+
+main_menu
