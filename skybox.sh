@@ -28,7 +28,7 @@ if ! command -v python3 >/dev/null; then
     )
 fi
 
-SELF="$(readlink -f "\$0")"
+SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"
 
 exec python3 -I -X utf8 -u /dev/fd/3 "$SELF" 3<<'SKYBOX_PYTHON'
 
