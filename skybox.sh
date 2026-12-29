@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SKYBOX-NGINX-V2
-# SkyBox v2.1
+# SkyBox v2.2
 # Debian / Ubuntu + systemd
 
 set -Eeuo pipefail
@@ -47,18 +47,23 @@ import tempfile
 import subprocess
 import ipaddress
 import datetime
+import calendar
 import fcntl
 import pwd
 import grp
+import getpass
+import binascii
+import warnings
 
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
 # ==========================================================
+# SkyBox v2.2
 # 基础设置
 # ==========================================================
 
-VERSION = "2.1"
+VERSION = "2.2"
 
 BASE = Path("/etc/skybox")
 DATA = BASE / "nodes.json"
@@ -98,12 +103,22 @@ METHODS = [
     "chacha20-ietf-poly1305",
 ]
 
-os.umask(0o022)
+KEY_LENGTHS = {
+    "2022-blake3-aes-128-gcm": 16,
+    "2022-blake3-aes-256-gcm": 32,
+}
 
-BASE.mkdir(mode=0o700, parents=True, exist_ok=True)
+os.umask(0o022)
 
 if BASE.is_symlink():
     sys.exit("拒绝使用符号链接形式的配置目录")
+
+BASE.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+if BASE.stat().st_uid != 0:
+    sys.exit("配置目录必须属于 root")
+
+os.chmod(BASE, 0o700)
 
 lock_file = open("/run/skybox-manager.lock", "a")
 
@@ -132,11 +147,22 @@ def title(message):
 
 
 def ask(message):
-    return input(message + " [y/N]: ").strip().lower() == "y"
+    while True:
+        value = input(
+            message + " [y/N]: "
+        ).strip().lower()
+
+        if value in ("y", "yes"):
+            return True
+
+        if value in ("", "n", "no"):
+            return False
+
+        print("请输入 y 确认，或输入 n 取消")
 
 
 def run(*args, capture=False, check=True, timeout=None,
-        stdin_text=None, quiet=False):
+        stdin_text=None, quiet=False, env=None, cwd=None):
 
     command = [str(x) for x in args]
 
@@ -147,25 +173,37 @@ def run(*args, capture=False, check=True, timeout=None,
         "input": stdin_text,
     }
 
+    if env is not None:
+        options["env"] = env
+
+    if cwd is not None:
+        options["cwd"] = str(cwd)
+
     if capture:
         options["stdout"] = subprocess.PIPE
         options["stderr"] = subprocess.PIPE
+
     elif quiet:
         options["stdout"] = subprocess.DEVNULL
         options["stderr"] = subprocess.DEVNULL
 
     try:
         return subprocess.run(command, **options)
+
     except subprocess.CalledProcessError as exc:
         detail = (exc.stderr or "").strip()
+
         if detail:
             print(detail)
+
         fail(
             f"命令执行失败：{command[0]} "
             f"（退出码 {exc.returncode}）"
         )
+
     except subprocess.TimeoutExpired:
         fail(f"命令超时：{command[0]}")
+
     except FileNotFoundError:
         fail(f"未安装命令：{command[0]}")
 
@@ -176,15 +214,23 @@ def output(*args):
 
 def active(service):
     return run(
-        "systemctl", "is-active", "--quiet", service,
-        check=False, quiet=True
+        "systemctl",
+        "is-active",
+        "--quiet",
+        service,
+        check=False,
+        quiet=True
     ).returncode == 0
 
 
 def enabled(service):
     return run(
-        "systemctl", "is-enabled", "--quiet", service,
-        check=False, quiet=True
+        "systemctl",
+        "is-enabled",
+        "--quiet",
+        service,
+        check=False,
+        quiet=True
     ).returncode == 0
 
 
@@ -192,16 +238,14 @@ def install_packages(*packages):
     env = os.environ.copy()
     env["DEBIAN_FRONTEND"] = "noninteractive"
 
-    subprocess.run(
-        ["apt-get", "update"],
-        env=env,
-        check=True
-    )
+    run("apt-get", "update", env=env)
 
-    subprocess.run(
-        ["apt-get", "install", "-y", *packages],
-        env=env,
-        check=True
+    run(
+        "apt-get",
+        "install",
+        "-y",
+        *packages,
+        env=env
     )
 
 
@@ -215,13 +259,18 @@ def ensure_tools():
     }
 
     missing = [
-        package for cmd, package in tools.items()
+        package
+        for cmd, package in tools.items()
         if not shutil.which(cmd)
     ]
 
     if missing:
         install_packages(*missing, "ca-certificates")
 
+
+# ==========================================================
+# 文件管理
+# ==========================================================
 
 def atomic_write(path, content, mode=0o600, gid=None):
     path = Path(path)
@@ -270,12 +319,15 @@ def backup_file(path):
     if not path.exists():
         return None
 
-    stat = path.stat()
+    if not path.is_file():
+        fail(f"不是普通文件：{path}")
+
+    info = path.stat()
 
     return (
-        path.read_text(),
-        stat.st_mode & 0o777,
-        stat.st_gid
+        path.read_text(encoding="utf-8"),
+        info.st_mode & 0o777,
+        info.st_gid
     )
 
 
@@ -291,6 +343,18 @@ def restore_file(path, backup):
         )
 
 
+def clear_exports():
+    for path in [
+        BASE / "mihomo-nodes.json",
+        BASE / "sing-box-nodes.json"
+    ]:
+        remove_file(path)
+
+
+# ==========================================================
+# 节点数据库
+# ==========================================================
+
 def save_data(data):
     atomic_write(
         DATA,
@@ -303,31 +367,44 @@ def save_data(data):
 
 
 def load_data():
+    if DATA.is_symlink():
+        fail("拒绝读取符号链接形式的节点数据库")
+
     if not DATA.exists():
+        if SB_MARK.exists() or SITE_MARK.exists():
+            fail("节点数据库丢失，请先检查历史备份")
+
         save_data({
             "ss": [],
             "reality": [],
             "website": None
         })
 
-    if DATA.is_symlink():
-        fail("拒绝读取符号链接形式的节点数据库")
-
     try:
-        data = json.loads(DATA.read_text())
+        data = json.loads(
+            DATA.read_text(encoding="utf-8")
+        )
     except Exception:
         fail("nodes.json 损坏，请检查或恢复备份")
 
     if not isinstance(data, dict):
         fail("数据库格式错误")
 
-    if not isinstance(data.get("ss"), list):
-        fail("SS 数据格式错误")
+    for group in ["ss", "reality"]:
+        if not isinstance(data.get(group), list):
+            fail(f"{group} 数据格式错误")
 
-    if not isinstance(data.get("reality"), list):
-        fail("REALITY 数据格式错误")
+        for node in data[group]:
+            if not isinstance(node, dict):
+                fail(f"{group} 节点格式错误")
 
     data.setdefault("website", None)
+
+    if (
+        data["website"] is not None
+        and not isinstance(data["website"], dict)
+    ):
+        fail("网站数据格式错误")
 
     os.chmod(DATA, 0o600)
 
@@ -339,6 +416,9 @@ def domain_of(data):
 
 
 def valid_domain(domain):
+    if not isinstance(domain, str):
+        return False
+
     pattern = (
         r"(?=.{1,253}$)"
         r"(?:[a-zA-Z0-9]"
@@ -349,10 +429,16 @@ def valid_domain(domain):
     return bool(re.fullmatch(pattern, domain))
 
 
+# ==========================================================
+# 网络与端口检查
+# ==========================================================
+
 def public_ip():
     result = output(
-        "curl", "-4fsS",
-        "--max-time", "10",
+        "curl",
+        "-4fsS",
+        "--max-time",
+        "10",
         "https://api.ipify.org"
     )
 
@@ -365,27 +451,33 @@ def public_ip():
 def check_dns(domain):
     ip = public_ip()
 
-    addresses = {
-        result[4][0]
-        for result in socket.getaddrinfo(
-            domain, None, socket.AF_INET
-        )
-    }
+    try:
+        addresses = {
+            result[4][0]
+            for result in socket.getaddrinfo(
+                domain,
+                None,
+                socket.AF_INET
+            )
+        }
+    except socket.gaierror:
+        fail("域名 IPv4 解析失败")
 
     print("服务器公网 IPv4：", ip)
     print("域名 IPv4 解析：", ", ".join(sorted(addresses)))
 
     if addresses != {ip}:
         fail(
-            "域名解析不匹配。请检查 A 记录，"
-            "并关闭 Cloudflare 代理后重试"
+            "域名解析不匹配，请检查 A 记录"
         )
 
     try:
         ipv6 = {
             result[4][0]
             for result in socket.getaddrinfo(
-                domain, None, socket.AF_INET6
+                domain,
+                None,
+                socket.AF_INET6
             )
         }
     except socket.gaierror:
@@ -393,15 +485,16 @@ def check_dns(domain):
 
     if ipv6:
         fail(
-            "检测到 AAAA 记录。当前脚本使用 IPv4，"
-            "请先移除该域名的 AAAA 记录"
+            "检测到 AAAA 记录，当前脚本仅支持 IPv4"
         )
 
 
 def port_used(port):
     for option in ["-ltn", "-lun"]:
         result = output(
-            "ss", "-H", option,
+            "ss",
+            "-H",
+            option,
             f"sport = :{port}"
         )
 
@@ -423,8 +516,12 @@ def choose_port(kind, data):
     print("1) 随机端口")
     print("2) 手动输入端口")
     print(f"3) 默认端口 {default}")
+    print("0) 取消")
 
     choice = input("请选择 [1]: ").strip() or "1"
+
+    if choice == "0":
+        return None
 
     if choice == "1":
         for _ in range(300):
@@ -466,12 +563,15 @@ def choose_port(kind, data):
 
 
 # ==========================================================
-# sing-box 安装及配置管理
+# sing-box 安装
 # ==========================================================
 
 def ensure_sb():
+    if SB_DIR.is_symlink():
+        fail("sing-box 配置目录不能是符号链接")
+
     if shutil.which("sing-box"):
-        if not SB_MARK.exists():
+        if not SB_MARK.is_file() or SB_MARK.is_symlink():
             fail(
                 "检测到非本脚本安装的 sing-box，"
                 "为防止覆盖已有配置，拒绝接管"
@@ -486,7 +586,13 @@ def ensure_sb():
     install_packages("curl", "ca-certificates")
 
     key = Path("/etc/apt/keyrings/sagernet.asc")
-    source = Path("/etc/apt/sources.list.d/sagernet.sources")
+
+    source = Path(
+        "/etc/apt/sources.list.d/sagernet.sources"
+    )
+
+    if key.is_symlink() or source.is_symlink():
+        fail("软件源路径异常")
 
     if not source.exists() and not key.exists():
         key.parent.mkdir(
@@ -496,9 +602,11 @@ def ensure_sb():
         )
 
         result = output(
-            "curl", "-fsSL",
-            "--max-time", "30",
-            "https://packages.sagernet.org/gpg.key"
+            "curl",
+            "-fsSL",
+            "--max-time",
+            "30",
+            "https://sing-box.app/gpg.key"
         )
 
         if "BEGIN PGP PUBLIC KEY BLOCK" not in result:
@@ -509,7 +617,7 @@ def ensure_sb():
         atomic_write(
             source,
             "Types: deb\n"
-            "URIs: https://packages.sagernet.org/deb/\n"
+            "URIs: https://deb.sagernet.org/\n"
             "Suites: *\n"
             "Components: *\n"
             "Enabled: yes\n"
@@ -517,10 +625,13 @@ def ensure_sb():
             0o644
         )
 
-        atomic_write(BASE / "installed-sagernet-repo", "1\n")
+        atomic_write(
+            BASE / "installed-sagernet-repo",
+            "1\n"
+        )
 
     elif not source.exists() or not key.exists():
-        fail("已有不完整的 SagerNet APT 软件源，请先检查")
+        fail("已有不完整的 SagerNet APT 软件源")
 
     install_packages("sing-box")
 
@@ -533,6 +644,24 @@ def ensure_sb():
 
     print("sing-box 安装完成")
 
+
+def require_managed_sb():
+    if not SB_MARK.is_file() or SB_MARK.is_symlink():
+        fail("sing-box 未安装或不属于本项目")
+
+    if not shutil.which("sing-box"):
+        fail("未找到 sing-box 程序")
+
+    if CONFIG.is_symlink() or not CONFIG.is_file():
+        fail("sing-box 配置不存在或异常")
+
+    if SB_DIR.is_symlink():
+        fail("sing-box 配置目录异常")
+
+
+# ==========================================================
+# sing-box 配置生成
+# ==========================================================
 
 def render_config(data):
     inbounds = []
@@ -589,21 +718,133 @@ def render_config(data):
 
 
 def sb_group():
+    group = output(
+        "systemctl",
+        "show",
+        "sing-box",
+        "-p",
+        "Group",
+        "--value"
+    )
+
+    if group:
+        if group.isdigit():
+            return int(group)
+
+        return grp.getgrnam(group).gr_gid
+
     user = output(
-        "systemctl", "show", "sing-box",
-        "-p", "User", "--value"
+        "systemctl",
+        "show",
+        "sing-box",
+        "-p",
+        "User",
+        "--value"
     )
 
     if not user or user == "root":
         return 0
 
+    if user.isdigit():
+        return pwd.getpwuid(int(user)).pw_gid
+
     return pwd.getpwnam(user).pw_gid
 
 
+def validate_nodes(data):
+    ports = set()
+    ids = set()
+
+    for kind in ["ss", "reality"]:
+        if not isinstance(data.get(kind), list):
+            fail("节点列表格式错误")
+
+        for node in data[kind]:
+            if not isinstance(node, dict):
+                fail("节点数据格式错误")
+
+            node_id = node.get("id")
+            port = node.get("port")
+
+            if not isinstance(node_id, str) or not node_id:
+                fail("节点 ID 无效")
+
+            if node_id in ids:
+                fail("存在重复节点 ID")
+
+            if type(port) is not int:
+                fail("节点端口类型错误")
+
+            if not (1024 <= port <= 65535 or port == 443):
+                fail("节点端口超出范围")
+
+            if port == 8443:
+                fail("8443 为 Nginx 保留端口")
+
+            if kind == "ss" and port == 443:
+                fail("SS 节点不能使用 443 端口")
+
+            if port in ports:
+                fail("存在重复端口")
+
+            ids.add(node_id)
+            ports.add(port)
+
+            if kind == "ss":
+                method = node.get("method")
+                password = node.get("password")
+
+                if method not in METHODS:
+                    fail("不支持的 Shadowsocks 加密方式")
+
+                if not isinstance(password, str) or not password:
+                    fail("节点密码不能为空")
+
+                if method in KEY_LENGTHS:
+                    validate_2022_password(method, password)
+
+            else:
+                for field in [
+                    "uuid",
+                    "sni",
+                    "private_key",
+                    "public_key",
+                    "sid"
+                ]:
+                    if (
+                        not isinstance(node.get(field), str)
+                        or not node[field]
+                    ):
+                        fail(f"REALITY 字段无效：{field}")
+
+                try:
+                    uuid.UUID(node["uuid"])
+                except ValueError:
+                    fail("REALITY UUID 格式错误")
+
+                if not valid_domain(node["sni"]):
+                    fail("REALITY SNI 格式错误")
+
+                if not re.fullmatch(
+                    r"(?:[a-fA-F0-9]{2}){1,8}",
+                    node["sid"]
+                ):
+                    fail("REALITY Short ID 格式错误")
+
+
 def commit_data(candidate):
+    validate_nodes(candidate)
+
     ensure_sb()
 
-    SB_DIR.mkdir(mode=0o755, parents=True, exist_ok=True)
+    if SB_DIR.is_symlink():
+        fail("sing-box 配置目录异常")
+
+    SB_DIR.mkdir(
+        mode=0o755,
+        parents=True,
+        exist_ok=True
+    )
 
     config = render_config(candidate)
 
@@ -617,6 +858,13 @@ def commit_data(candidate):
     old_data = backup_file(DATA)
 
     was_active = active("sing-box")
+    was_enabled = enabled("sing-box")
+
+    has_nodes = bool(
+        candidate["ss"] or candidate["reality"]
+    )
+
+    print("正在检查 sing-box 配置……")
 
     with tempfile.TemporaryDirectory(
         dir=str(BASE)
@@ -629,7 +877,8 @@ def commit_data(candidate):
         run(
             "sing-box",
             "check",
-            "-c", test_config
+            "-c",
+            test_config
         )
 
     try:
@@ -642,7 +891,7 @@ def commit_data(candidate):
             gid
         )
 
-        if candidate["ss"] or candidate["reality"]:
+        if has_nodes:
             run("systemctl", "enable", "sing-box")
             run("systemctl", "restart", "sing-box")
 
@@ -650,33 +899,88 @@ def commit_data(candidate):
 
             if not active("sing-box"):
                 fail("sing-box 服务启动失败")
+
         else:
+            print("当前已无节点，正在停止 sing-box")
+
             run("systemctl", "stop", "sing-box")
 
+            if active("sing-box"):
+                fail("sing-box 服务停止失败")
+
         save_data(candidate)
+
+        saved = load_data()
+
+        if saved != candidate:
+            fail("数据库写入结果与预期不一致")
+
+        actual = json.loads(
+            CONFIG.read_text(encoding="utf-8")
+        )
+
+        if actual != config:
+            fail("sing-box 配置写入结果与预期不一致")
 
     except BaseException:
         print("操作失败，正在恢复原配置……")
 
-        restore_file(CONFIG, old_config)
-        restore_file(DATA, old_data)
+        try:
+            restore_file(CONFIG, old_config)
+            restore_file(DATA, old_data)
 
-        if was_active:
-            run(
-                "systemctl", "restart", "sing-box",
-                check=False
-            )
-        else:
-            run(
-                "systemctl", "stop", "sing-box",
-                check=False
-            )
+            if was_enabled:
+                run(
+                    "systemctl",
+                    "enable",
+                    "sing-box",
+                    check=False
+                )
+            else:
+                run(
+                    "systemctl",
+                    "disable",
+                    "sing-box",
+                    check=False
+                )
+
+            if was_active:
+                result = run(
+                    "systemctl",
+                    "restart",
+                    "sing-box",
+                    check=False
+                )
+            else:
+                result = run(
+                    "systemctl",
+                    "stop",
+                    "sing-box",
+                    check=False
+                )
+
+            if result.returncode != 0:
+                print("警告：原服务状态恢复失败，请检查日志")
+            else:
+                print("原配置已恢复")
+
+        except Exception as exc:
+            print("自动恢复失败：", exc)
+            print("请检查历史备份")
 
         raise
 
-    clear_exports()
+    try:
+        clear_exports()
+    except OSError as exc:
+        print("警告：旧导出文件清理失败：", exc)
+
     print("节点配置已保存")
 
+
+# ==========================================================
+# Shadowsocks 加密方式及密码
+# ==========================================================
 
 def choose_method():
     title("选择 Shadowsocks 加密方式")
@@ -684,7 +988,12 @@ def choose_method():
     for index, method in enumerate(METHODS, 1):
         print(f"{index}) {method}")
 
+    print("0) 取消")
+
     choice = input("请选择 [1]: ").strip() or "1"
+
+    if choice == "0":
+        return None
 
     if choice not in ["1", "2", "3", "4", "5"]:
         fail("无效加密方式")
@@ -693,22 +1002,167 @@ def choose_method():
 
 
 def generate_password(method):
-    if method == METHODS[0]:
+    if method in KEY_LENGTHS:
         return base64.b64encode(
-            secrets.token_bytes(16)
-        ).decode()
+            secrets.token_bytes(KEY_LENGTHS[method])
+        ).decode("ascii")
 
-    if method == METHODS[1]:
-        return base64.b64encode(
-            secrets.token_bytes(32)
-        ).decode()
+    if method not in METHODS:
+        fail("不支持的加密方式")
 
     return secrets.token_hex(24)
 
 
+def validate_2022_password(method, password):
+    length = KEY_LENGTHS.get(method)
+
+    if length is None:
+        fail("不是支持的 SS 2022 加密方式")
+
+    try:
+        decoded = base64.b64decode(
+            password,
+            validate=True
+        )
+    except (ValueError, binascii.Error):
+        fail("不是有效的标准 Base64 密钥")
+
+    if len(decoded) != length:
+        fail(
+            f"Base64 解码后的密钥必须为 {length} 字节"
+        )
+
+    canonical = base64.b64encode(
+        decoded
+    ).decode("ascii")
+
+    if canonical != password:
+        fail("Base64 密钥格式不规范")
+
+
+def read_hidden_password(prompt):
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter(
+                "error",
+                getpass.GetPassWarning
+            )
+
+            return getpass.getpass(prompt)
+
+    except getpass.GetPassWarning:
+        fail(
+            "当前终端无法隐藏密码输入，"
+            "请使用交互式终端操作"
+        )
+
+
+def custom_password(method):
+    title("Shadowsocks 自定义密码")
+
+    if method not in METHODS:
+        fail("不支持的加密方式")
+
+    print("当前加密方式：", method)
+    print("密码输入过程中不会显示字符")
+    print("直接回车取消操作")
+    print()
+
+    if method in KEY_LENGTHS:
+        length = KEY_LENGTHS[method]
+
+        print("当前使用 Shadowsocks 2022")
+        print("必须输入有效的标准 Base64 随机密钥")
+        print(f"解码后必须为 {length} 字节")
+        print("不能直接使用普通字符串密码")
+
+    else:
+        print("支持自定义字符串密码")
+        print("密码长度：12～256 个字符")
+        print("不允许首尾空格或控制字符")
+        print("建议使用高强度随机密码")
+
+    print("-" * 48)
+
+    while True:
+        password = read_hidden_password(
+            "请输入新密码: "
+        )
+
+        if not password:
+            print("已取消密码设置")
+            return None
+
+        if method in KEY_LENGTHS:
+            try:
+                validate_2022_password(
+                    method,
+                    password
+                )
+            except SkyError as exc:
+                print("密码格式错误：", exc)
+                continue
+
+        else:
+            if len(password) < 12:
+                print("密码不能少于 12 个字符")
+                continue
+
+            if len(password) > 256:
+                print("密码不能超过 256 个字符")
+                continue
+
+            if password != password.strip():
+                print("密码首尾不能包含空格")
+                continue
+
+            if not password.isprintable():
+                print("密码不能包含控制字符")
+                continue
+
+        confirm = read_hidden_password(
+            "请再次输入新密码: "
+        )
+
+        if not confirm:
+            print("已取消密码设置")
+            return None
+
+        if password != confirm:
+            print("两次密码输入不一致，请重新输入")
+            continue
+
+        print("密码格式检查通过")
+
+        return password
+
+
+def choose_password(method):
+    title("选择密码设置方式")
+
+    print("1) 自动生成随机密码（推荐）")
+    print("2) 自定义密码")
+    print("0) 取消")
+
+    choice = input("请选择 [1]: ").strip() or "1"
+
+    if choice == "0":
+        return None
+
+    if choice == "1":
+        return generate_password(method)
+
+    if choice == "2":
+        return custom_password(method)
+
+    fail("无效选择")
+
+
 def generate_keys():
     text = output(
-        "sing-box", "generate", "reality-keypair"
+        "sing-box",
+        "generate",
+        "reality-keypair"
     )
 
     private = re.search(
@@ -757,7 +1211,8 @@ def site_update():
         old = temp / "old"
 
         run(
-            "git", "clone",
+            "git",
+            "clone",
             "--depth=1",
             REPO_URL,
             repo
@@ -772,7 +1227,7 @@ def site_update():
             fail("网站仓库缺少 index.html")
 
         if src.is_symlink():
-            fail("不允许网站根目录为符号链接")
+            fail("网站根目录不能为符号链接")
 
         for item in src.rglob("*"):
             if item.is_symlink():
@@ -782,9 +1237,13 @@ def site_update():
             src,
             new,
             ignore=shutil.ignore_patterns(
-                ".git", ".gitignore", ".github",
-                ".env", ".env.*",
-                "*.pem", "*.key",
+                ".git",
+                ".gitignore",
+                ".github",
+                ".env",
+                ".env.*",
+                "*.pem",
+                "*.key",
                 "node_modules"
             )
         )
@@ -802,6 +1261,7 @@ def site_update():
 
         try:
             os.replace(new, SITE)
+
         except BaseException:
             if old.exists():
                 os.replace(old, SITE)
@@ -886,6 +1346,9 @@ def reload_nginx():
 
 
 def write_nginx(domain, https=True):
+    if NGINX_CONF.is_symlink():
+        fail("Nginx 配置不能为符号链接")
+
     if NGINX_CONF.exists():
         existing = NGINX_CONF.read_text()
 
@@ -908,7 +1371,9 @@ def write_nginx(domain, https=True):
 
         if active("nginx"):
             run(
-                "systemctl", "reload", "nginx",
+                "systemctl",
+                "reload",
+                "nginx",
                 check=False
             )
 
@@ -916,9 +1381,6 @@ def write_nginx(domain, https=True):
 
 
 def prepare_acme():
-    if ACME.is_symlink():
-        fail("ACME 目录不能是符号链接")
-
     challenge = ACME / ".well-known" / "acme-challenge"
 
     for directory in [
@@ -951,10 +1413,13 @@ def test_acme(domain):
     try:
         result = output(
             "curl",
-            "--noproxy", "*",
+            "--noproxy",
+            "*",
             "-fsS",
-            "--max-time", "10",
-            "--resolve", f"{domain}:80:127.0.0.1",
+            "--max-time",
+            "10",
+            "--resolve",
+            f"{domain}:80:127.0.0.1",
             f"http://{domain}/.well-known/acme-challenge/{token}"
         )
 
@@ -968,22 +1433,24 @@ def test_acme(domain):
 
 
 def check_https(domain=None):
-    data = load_data()
-
     if not domain:
-        domain = domain_of(data)
+        domain = domain_of(load_data())
 
-    if not domain or not valid_domain(domain):
+    if not valid_domain(domain):
         fail("请先部署网站")
 
     run(
         "curl",
-        "--noproxy", "*",
+        "--noproxy",
+        "*",
         "-fsS",
-        "--max-time", "12",
-        "--resolve", f"{domain}:8443:127.0.0.1",
+        "--max-time",
+        "12",
+        "--resolve",
+        f"{domain}:8443:127.0.0.1",
         f"https://{domain}:8443/",
-        "-o", "/dev/null"
+        "-o",
+        "/dev/null"
     )
 
     print("本机 HTTPS 验证正常")
@@ -1002,11 +1469,14 @@ def ensure_web_packages():
 
 
 def setup_renewal(domain):
+    if HOOK.is_symlink():
+        fail("证书部署钩子不能为符号链接")
+
     if HOOK.exists():
         old = HOOK.read_text()
 
         if "# Managed by SkyBox v2" not in old:
-            fail("发现已有非本版本的证书部署钩子")
+            fail("发现非本版本的证书部署钩子")
 
     content = f"""#!/usr/bin/env bash
 # Managed by SkyBox v2
@@ -1047,26 +1517,32 @@ def request_certificate(domain):
         "certbot",
         "certonly",
         "--webroot",
-        "--webroot-path", str(ACME),
-        "--preferred-challenges", "http",
-        "--cert-name", domain,
+        "--webroot-path",
+        str(ACME),
+        "--preferred-challenges",
+        "http",
+        "--cert-name",
+        domain,
         "--non-interactive",
         "--agree-tos",
         "--keep-until-expiring",
-        "-d", domain,
+        "-d",
+        domain,
     ]
 
     if email:
         if "@" not in email:
             fail("邮箱格式错误")
+
         args.extend(["--email", email])
     else:
         args.append("--register-unsafely-without-email")
 
     run(*args)
 
-    if not (LE / domain / "fullchain.pem").exists():
-        fail("未找到签发后的证书")
+    for filename in ["fullchain.pem", "privkey.pem"]:
+        if not (LE / domain / filename).is_file():
+            fail(f"未找到证书文件：{filename}")
 
 
 def site_install():
@@ -1075,10 +1551,17 @@ def site_install():
     if domain_of(data):
         fail("网站已经部署，请使用更新网站功能")
 
-    pending = PENDING.read_text().strip() if PENDING.exists() else ""
+    if PENDING.is_symlink():
+        fail("部署状态文件异常")
+
+    pending = (
+        PENDING.read_text().strip()
+        if PENDING.exists()
+        else ""
+    )
 
     domain = input(
-        f"输入灰云域名 [{pending}]: "
+        f"输入域名 [{pending}]: "
     ).strip().lower() or pending
 
     if not valid_domain(domain):
@@ -1099,7 +1582,9 @@ def site_install():
 
     if port_used(8443):
         if not (
-            pending and NGINX_CONF.exists()
+            pending
+            and NGINX_CONF.is_file()
+            and not NGINX_CONF.is_symlink()
             and "# Managed by SkyBox v2" in NGINX_CONF.read_text()
         ):
             fail("8443 端口已占用")
@@ -1116,6 +1601,7 @@ def site_install():
     print("本地 HTTPS：127.0.0.1:8443")
 
     if not ask("确认部署并同意 Let's Encrypt 服务条款？"):
+        print("已取消部署")
         return
 
     atomic_write(PENDING, domain + "\n")
@@ -1150,7 +1636,7 @@ def site_install():
 
     remove_file(PENDING)
 
-    os.chmod(BASE, 0o700)
+    clear_exports()
 
     title("网站部署成功")
 
@@ -1159,13 +1645,8 @@ def site_install():
     print("HTTPS：127.0.0.1:8443")
     print("证书验证：Webroot")
     print("自动续签：已启用")
+    print("建议立即执行模拟续签测试")
 
-    print("建议立即使用网站菜单执行模拟续签测试")
-
-
-# ==========================================================
-# 证书管理
-# ==========================================================
 
 def managed_domain():
     data = load_data()
@@ -1177,8 +1658,8 @@ def managed_domain():
     if data["website"].get("engine") != "nginx":
         fail("当前网站不是本项目管理的 Nginx 网站")
 
-    if not SITE_MARK.exists():
-        fail("缺少本项目的网站管理标记")
+    if not SITE_MARK.is_file() or SITE_MARK.is_symlink():
+        fail("缺少有效的网站管理标记")
 
     if SITE_MARK.read_text().strip() != domain:
         fail("网站管理标记与域名不一致")
@@ -1186,12 +1667,12 @@ def managed_domain():
     return domain
 
 
-def certificate_info():
-    data = load_data()
-    domain = domain_of(data)
+# ==========================================================
+# 证书管理
+# ==========================================================
 
-    if not valid_domain(domain):
-        fail("尚未部署网站")
+def certificate_info():
+    domain = managed_domain()
 
     cert = LE / domain / "fullchain.pem"
 
@@ -1201,17 +1682,15 @@ def certificate_info():
     title("网站和证书信息")
 
     print("域名：", domain)
-    print(
-        "网站引擎：",
-        data["website"].get("engine", "未知")
-    )
-
+    print("网站引擎：Nginx")
     print("网站目录：", SITE)
     print("证书目录：", LE / domain)
 
     run(
-        "openssl", "x509",
-        "-in", cert,
+        "openssl",
+        "x509",
+        "-in",
+        cert,
         "-noout",
         "-subject",
         "-issuer",
@@ -1220,17 +1699,13 @@ def certificate_info():
     )
 
     end = output(
-        "openssl", "x509",
-        "-in", cert,
-        "-noout", "-enddate"
+        "openssl",
+        "x509",
+        "-in",
+        cert,
+        "-noout",
+        "-enddate"
     ).split("=", 1)[1]
-
-    timestamp = time.mktime(
-        time.strptime(end, "%b %d %H:%M:%S %Y %Z")
-    )
-
-    # 将 GMT 证书时间转换为 UTC 时间戳
-    import calendar
 
     timestamp = calendar.timegm(
         time.strptime(end, "%b %d %H:%M:%S %Y %Z")
@@ -1242,6 +1717,7 @@ def certificate_info():
 
     if days < 0:
         print("警告：证书已经过期")
+
     elif days <= 15:
         print("提示：请检查自动续签是否正常")
 
@@ -1259,8 +1735,10 @@ def test_renewal():
     print("正在模拟证书续签……")
 
     run(
-        "certbot", "renew",
-        "--cert-name", domain,
+        "certbot",
+        "renew",
+        "--cert-name",
+        domain,
         "--dry-run",
         "--non-interactive"
     )
@@ -1274,8 +1752,10 @@ def manual_renewal():
     print("检查证书是否需要续签……")
 
     run(
-        "certbot", "renew",
-        "--cert-name", domain,
+        "certbot",
+        "renew",
+        "--cert-name",
+        domain,
         "--non-interactive"
     )
 
@@ -1288,14 +1768,16 @@ def renewal_status():
     title("自动续签状态")
 
     run(
-        "systemctl", "status",
+        "systemctl",
+        "status",
         "certbot.timer",
         "--no-pager",
         check=False
     )
 
     run(
-        "systemctl", "list-timers",
+        "systemctl",
+        "list-timers",
         "certbot.timer",
         "--all",
         "--no-pager",
@@ -1307,35 +1789,89 @@ def renewal_status():
 
     print(
         "钩子状态：",
-        "正常" if HOOK.exists() and os.access(HOOK, os.X_OK)
+        "正常"
+        if HOOK.is_file()
+        and not HOOK.is_symlink()
+        and os.access(HOOK, os.X_OK)
         else "不存在或不可执行"
     )
 
 
-# 节点创建、查看及修改
+def update_managed_site():
+    domain = managed_domain()
+
+    site_update()
+
+    check_https(domain)
+
+
+def reload_managed_nginx():
+    domain = managed_domain()
+
+    reload_nginx()
+
+    check_https(domain)
+
+
+# ==========================================================
+# 节点创建
+# ==========================================================
+
+def new_node_id(kind, data):
+    existing = {
+        n["id"]
+        for n in data["ss"] + data["reality"]
+    }
+
+    for _ in range(100):
+        node_id = kind + "-" + secrets.token_hex(4)
+
+        if node_id not in existing:
+            return node_id
+
+    fail("无法生成唯一节点 ID")
+
 
 def new_ss():
-    ensure_sb()
-
     data = load_data()
 
     port = choose_port("ss", data)
+
+    if port is None:
+        print("已取消新增节点")
+        return
+
     method = choose_method()
 
+    if method is None:
+        print("已取消新增节点")
+        return
+
+    password = choose_password(method)
+
+    if password is None:
+        print("已取消新增节点")
+        return
+
     node = {
-        "id": "ss-" + secrets.token_hex(4),
+        "id": new_node_id("ss", data),
         "port": port,
         "method": method,
-        "password": generate_password(method)
+        "password": password
     }
 
     data["ss"].append(node)
 
     commit_data(data)
 
-    print("新节点：", node["id"])
+    title("Shadowsocks 节点创建成功")
 
-    show_one("ss", node)
+    print("节点 ID：", node["id"])
+    print("节点端口：", node["port"])
+    print("加密方式：", node["method"])
+
+    if ask("是否显示分享链接及二维码？"):
+        show_one("ss", node)
 
 
 def new_reality():
@@ -1349,10 +1885,14 @@ def new_reality():
 
     port = choose_port("reality", data)
 
+    if port is None:
+        print("已取消新增节点")
+        return
+
     private, public = generate_keys()
 
     node = {
-        "id": "reality-" + secrets.token_hex(4),
+        "id": new_node_id("reality", data),
         "port": port,
         "uuid": str(uuid.uuid4()),
         "private_key": private,
@@ -1365,24 +1905,34 @@ def new_reality():
 
     commit_data(data)
 
-    print("新节点：", node["id"])
+    title("VLESS-REALITY 节点创建成功")
 
-    show_one("reality", node)
+    print("节点 ID：", node["id"])
+    print("节点端口：", node["port"])
+
+    if ask("是否显示分享链接及二维码？"):
+        show_one("reality", node)
 
 
-def list_nodes(kind=None):
-    data = load_data()
+# ==========================================================
+# 节点列表及节点选择
+# ==========================================================
+
+def list_nodes(kind=None, data=None):
+    if data is None:
+        data = load_data()
 
     title("已安装节点")
 
     print(
-        f"{'ID':<22}"
+        f"{'序号':<6}"
+        f"{'节点 ID':<22}"
         f"{'类型':<12}"
-        f"{'端口':<9}"
+        f"{'端口':<10}"
         f"加密方式 / SNI"
     )
 
-    print("-" * 70)
+    print("-" * 78)
 
     found = False
 
@@ -1390,36 +1940,85 @@ def list_nodes(kind=None):
         if kind and group != kind:
             continue
 
-        for n in data[group]:
+        for index, n in enumerate(data[group], 1):
             found = True
 
-            detail = n["method"] if group == "ss" else n["sni"]
+            detail = (
+                n["method"]
+                if group == "ss"
+                else n["sni"]
+            )
 
             print(
-                f"{n['id']:<22}"
+                f"{index:<8}"
+                f"{n['id']:<24}"
                 f"{group.upper():<14}"
-                f"{n['port']:<10}"
+                f"{n['port']:<12}"
                 f"{detail}"
             )
 
     if not found:
         print("暂无节点")
 
+    print("-" * 78)
+
+    if kind:
+        print("节点总数：", len(data[kind]))
+    else:
+        print("SS 节点：", len(data["ss"]))
+        print("REALITY 节点：", len(data["reality"]))
+
     return found
 
 
 def select_node(kind, data):
-    if not list_nodes(kind):
-        fail("没有可操作的节点")
+    if kind not in ("ss", "reality"):
+        fail("节点类型不正确")
 
-    node_id = input("输入节点 ID: ").strip()
+    nodes = data[kind]
 
-    for node in data[kind]:
-        if node["id"] == node_id:
-            return node
+    name = (
+        "Shadowsocks"
+        if kind == "ss"
+        else "VLESS-REALITY"
+    )
 
-    fail("节点不存在或类型不匹配")
+    if not nodes:
+        fail(f"当前没有可操作的 {name} 节点")
 
+    list_nodes(kind, data)
+
+    print("支持输入节点序号或完整节点 ID")
+    print("输入 0 返回上一级菜单")
+
+    while True:
+        value = input(
+            "请选择节点: "
+        ).strip()
+
+        if value == "0":
+            return None
+
+        if not value:
+            print("请输入节点序号或节点 ID")
+            continue
+
+        for node in nodes:
+            if node["id"] == value:
+                return node
+
+        if re.fullmatch(r"[0-9]{1,9}", value):
+            index = int(value)
+
+            if 1 <= index <= len(nodes):
+                return nodes[index - 1]
+
+        print("节点不存在，请重新选择")
+
+
+# ==========================================================
+# 分享链接及二维码
+# ==========================================================
 
 def server_host(data):
     domain = domain_of(data)
@@ -1439,16 +2038,16 @@ def link_one(kind, node, host):
 
         if method.startswith("2022-"):
             user = (
-                quote(method, safe="") +
-                ":" +
-                quote(password, safe="")
+                quote(method, safe="")
+                + ":"
+                + quote(password, safe="")
             )
         else:
-            raw = f"{method}:{password}".encode()
+            raw = f"{method}:{password}".encode("utf-8")
 
             user = base64.urlsafe_b64encode(
                 raw
-            ).decode().rstrip("=")
+            ).decode("ascii").rstrip("=")
 
         return (
             f"ss://{user}@{host}:"
@@ -1481,18 +2080,30 @@ def show_one(kind, node):
 
     title("节点分享链接")
 
+    print("节点 ID：", node["id"])
+    print("服务器：", host)
+    print("端口：", node["port"])
+
+    if kind == "ss":
+        print("加密方式：", node["method"])
+
+    print()
     print(link)
 
     print()
     print("节点二维码：")
 
     if shutil.which("qrencode"):
-        run(
+        result = run(
             "qrencode",
-            "-t", "ANSIUTF8",
+            "-t",
+            "ANSIUTF8",
             stdin_text=link,
             check=False
         )
+
+        if result.returncode != 0:
+            print("二维码生成失败，请使用分享链接")
 
     print()
     print("分享链接包含节点凭据，请妥善保管")
@@ -1501,7 +2112,7 @@ def show_one(kind, node):
 def show_all():
     data = load_data()
 
-    if not list_nodes():
+    if not list_nodes(data=data):
         return
 
     host = server_host(data)
@@ -1518,38 +2129,244 @@ def show_all():
     print("请勿公开分享以上内容")
 
 
-def modify_node(kind, action):
+# ==========================================================
+# 单个节点删除
+# v2.2 两个菜单入口统一调用
+# ==========================================================
+
+def delete_one_node(kind):
+    if kind not in ("ss", "reality"):
+        fail("节点类型不正确")
+
     data = load_data()
 
     node = select_node(kind, data)
+
+    if node is None:
+        print("已取消删除")
+        return
+
+    require_managed_sb()
+
+    name = (
+        "Shadowsocks"
+        if kind == "ss"
+        else "VLESS-REALITY"
+    )
+
+    node_id = node["id"]
+    port = node["port"]
+
+    title("确认删除指定节点")
+
+    print("节点类型：", name)
+    print("节点 ID：", node_id)
+    print("节点端口：", port)
+
+    if kind == "ss":
+        print("加密方式：", node["method"])
+    else:
+        print("SNI 域名：", node["sni"])
+
+    print("-" * 48)
+    print("仅删除以上指定节点")
+    print("其他节点保持不变")
+    print("网站和证书保持不变")
+    print("删除前将自动备份配置")
+
+    if not ask("确认删除该节点？"):
+        print("已取消删除")
+        return
+
+    matches = [
+        item
+        for item in data[kind]
+        if item["id"] == node_id
+    ]
+
+    if len(matches) != 1:
+        fail("节点 ID 重复或不存在，已停止删除")
+
+    current_config = json.loads(
+        CONFIG.read_text(encoding="utf-8")
+    )
+
+    if current_config != render_config(data):
+        fail(
+            "当前 sing-box 配置与数据库不一致，"
+            "为避免误删其他配置，已停止删除"
+        )
+
+    print("正在备份当前配置……")
+
+    directory = backup_config()
+
+    candidate = copy.deepcopy(data)
+
+    candidate[kind] = [
+        item
+        for item in candidate[kind]
+        if item["id"] != node_id
+    ]
+
+    if len(candidate[kind]) != len(data[kind]) - 1:
+        fail("删除数量异常，已停止操作")
+
+    print("正在提交新的节点配置……")
+
+    commit_data(candidate)
+
+    print("正在检查删除结果……")
+
+    updated = load_data()
+
+    if any(
+        item["id"] == node_id
+        for item in updated[kind]
+    ):
+        fail("节点仍存在于数据库，请检查配置")
+
+    if updated != candidate:
+        fail("数据库保存结果与预期不一致")
+
+    actual_config = json.loads(
+        CONFIG.read_text(encoding="utf-8")
+    )
+
+    if actual_config != render_config(candidate):
+        fail("sing-box 配置与数据库不一致")
+
+    title("节点删除成功")
+
+    print("已删除节点：", node_id)
+    print("原节点端口：", port)
+    print("剩余 SS 节点：", len(updated["ss"]))
+    print("剩余 REALITY 节点：", len(updated["reality"]))
+    print("配置备份：", directory)
+
+    if not updated["ss"] and not updated["reality"]:
+        print("当前已无节点，sing-box 服务已停止")
+    else:
+        print("其他节点配置已保留")
+
+
+# ==========================================================
+# 节点修改
+# ==========================================================
+
+def modify_node(kind, action):
+    if action == "delete":
+        delete_one_node(kind)
+        return
+
+    data = load_data()
+
+    node = select_node(kind, data)
+
+    if node is None:
+        print("已取消操作")
+        return
 
     if action == "show":
         show_one(kind, node)
         return
 
     if action == "port":
-        node["port"] = choose_port(kind, data)
+        port = choose_port(kind, data)
 
-    elif action == "cipher":
-        method = choose_method()
-
-        node["method"] = method
-        node["password"] = generate_password(method)
-
-    elif action == "password":
-        if not ask("重新生成密码后旧链接将失效，确认？"):
+        if port is None:
+            print("已取消修改端口")
             return
 
-        node["password"] = generate_password(node["method"])
+        node["port"] = port
+
+    elif action == "cipher":
+        if kind != "ss":
+            fail("仅 Shadowsocks 支持修改加密方式")
+
+        method = choose_method()
+
+        if method is None:
+            print("已取消修改")
+            return
+
+        if method == node["method"]:
+            print("加密方式没有发生变化")
+            return
+
+        print("原加密方式：", node["method"])
+        print("新加密方式：", method)
+        print("修改加密方式后需要重新设置密码")
+
+        password = choose_password(method)
+
+        if password is None:
+            print("已取消修改")
+            return
+
+        if not ask("确认修改加密方式及密码？"):
+            print("已取消修改")
+            return
+
+        node["method"] = method
+        node["password"] = password
+
+    elif action == "password":
+        if kind != "ss":
+            fail("仅 Shadowsocks 支持修改密码")
+
+        print("节点 ID：", node["id"])
+        print("加密方式：", node["method"])
+
+        if not ask("重新生成随机密码后旧链接将失效，确认？"):
+            print("已取消修改密码")
+            return
+
+        node["password"] = generate_password(
+            node["method"]
+        )
+
+    elif action == "custom_password":
+        if kind != "ss":
+            fail("仅 Shadowsocks 支持自定义密码")
+
+        print("节点 ID：", node["id"])
+        print("节点端口：", node["port"])
+
+        password = custom_password(
+            node["method"]
+        )
+
+        if password is None:
+            return
+
+        if password == node["password"]:
+            print("新密码与原密码相同，无需修改")
+            return
+
+        print()
+        print("即将修改节点密码")
+        print("节点 ID：", node["id"])
+        print("节点端口：", node["port"])
+        print("加密方式：", node["method"])
+        print("修改后原分享链接将失效")
+
+        if not ask("确认使用自定义密码？"):
+            print("已取消修改密码")
+            return
+
+        node["password"] = password
 
     elif action == "uuid":
-        if not ask("确认重新生成 UUID？"):
+        if not ask("重新生成 UUID 后旧链接失效，确认？"):
+            print("已取消操作")
             return
 
         node["uuid"] = str(uuid.uuid4())
 
     elif action == "keys":
-        if not ask("确认重新生成密钥对？"):
+        if not ask("重新生成密钥对后旧链接失效，确认？"):
+            print("已取消操作")
             return
 
         private, public = generate_keys()
@@ -1558,12 +2375,18 @@ def modify_node(kind, action):
         node["public_key"] = public
 
     elif action == "sid":
+        if not ask("重新生成 Short ID 后旧链接失效，确认？"):
+            print("已取消操作")
+            return
+
         node["sid"] = secrets.token_hex(8)
 
     elif action == "sni":
         domain = managed_domain()
 
-        sni = input("输入新 SNI 域名: ").strip().lower()
+        sni = input(
+            "输入新 SNI 域名: "
+        ).strip().lower()
 
         if not valid_domain(sni):
             fail("域名不合法")
@@ -1571,10 +2394,13 @@ def modify_node(kind, action):
         cert = LE / domain / "fullchain.pem"
 
         result = output(
-            "openssl", "x509",
-            "-in", cert,
+            "openssl",
+            "x509",
+            "-in",
+            cert,
             "-noout",
-            "-checkhost", sni
+            "-checkhost",
+            sni
         )
 
         if "does match certificate" not in result:
@@ -1584,33 +2410,28 @@ def modify_node(kind, action):
 
         node["sni"] = sni
 
-    elif action == "delete":
-        name = "Shadowsocks" if kind == "ss" else "VLESS-REALITY"
-
-        print("节点类型：", name)
-        print("节点 ID：", node["id"])
-        print("节点端口：", node["port"])
-        print("其他节点和网站将保留")
-
-        if not ask("确认仅删除以上节点？"):
-            return
-
-        backup_config()
-
-        data[kind].remove(node)
-
     else:
         fail("不支持的操作")
 
+    print("正在保存节点配置……")
+
     commit_data(data)
 
-    if action != "delete":
-        print("修改成功")
+    messages = {
+        "custom_password": "自定义密码修改成功",
+        "password": "随机密码生成成功",
+        "cipher": "加密方式修改成功",
+        "port": "节点端口修改成功",
+        "uuid": "UUID 修改成功",
+        "keys": "密钥对重新生成成功",
+        "sid": "Short ID 重新生成成功",
+        "sni": "SNI 修改成功",
+    }
 
-        if ask("是否显示更新后的分享链接？"):
-            show_one(kind, node)
-    else:
-        print("节点已删除")
+    print(messages.get(action, "节点修改成功"))
+
+    if ask("是否显示更新后的分享链接？"):
+        show_one(kind, node)
 
 
 # ==========================================================
@@ -1628,8 +2449,12 @@ def export_nodes():
     print("1) 全部分享链接")
     print("2) Mihomo / Clash Meta JSON")
     print("3) sing-box 客户端 JSON")
+    print("0) 返回")
 
     choice = input("请选择: ").strip()
+
+    if choice == "0":
+        return
 
     if choice == "1":
         show_all()
@@ -1674,6 +2499,7 @@ def export_nodes():
             })
 
         result = {"proxies": items}
+
         filename = BASE / "mihomo-nodes.json"
 
     else:
@@ -1711,6 +2537,7 @@ def export_nodes():
             })
 
         result = {"outbounds": items}
+
         filename = BASE / "sing-box-nodes.json"
 
     content = json.dumps(
@@ -1752,12 +2579,13 @@ def status():
     print("REALITY 节点数量：", len(data["reality"]))
     print("网站域名：", domain_of(data) or "未部署")
 
-    list_nodes()
+    list_nodes(data=data)
 
     ports = {80, 443, 8443}
 
     ports.update(
-        n["port"] for n in data["ss"] + data["reality"]
+        n["port"]
+        for n in data["ss"] + data["reality"]
     )
 
     title("相关端口监听状态")
@@ -1773,11 +2601,15 @@ def status():
 def show_logs():
     run(
         "journalctl",
-        "-u", "sing-box",
-        "-u", "nginx",
-        "-u", "certbot.service",
+        "-u",
+        "sing-box",
+        "-u",
+        "nginx",
+        "-u",
+        "certbot.service",
         "--no-pager",
-        "-n", "100",
+        "-n",
+        "100",
         check=False
     )
 
@@ -1786,6 +2618,7 @@ def restart_services():
     data = load_data()
 
     if SITE_MARK.exists():
+        managed_domain()
         reload_nginx()
         print("Nginx 已重新加载")
 
@@ -1794,14 +2627,18 @@ def restart_services():
         and CONFIG.exists()
         and (data["ss"] or data["reality"])
     ):
+        require_managed_sb()
+
         run(
-            "sing-box", "check",
-            "-c", CONFIG
+            "sing-box",
+            "check",
+            "-c",
+            CONFIG
         )
 
         run("systemctl", "restart", "sing-box")
 
-        time.sleep(1)
+        time.sleep(1.5)
 
         if not active("sing-box"):
             fail("sing-box 重启失败")
@@ -1809,7 +2646,6 @@ def restart_services():
         print("sing-box 已重新启动")
 
     status()
-
 
 
 # ==========================================================
@@ -1880,7 +2716,8 @@ def backup_list():
 
     return sorted(
         [
-            p for p in BACKUPS.iterdir()
+            p
+            for p in BACKUPS.iterdir()
             if p.is_dir()
             and not p.is_symlink()
             and p.stat().st_uid == 0
@@ -1891,6 +2728,17 @@ def backup_list():
         ],
         reverse=True
     )
+
+
+def show_backup_list():
+    items = backup_list()
+
+    if not items:
+        print("暂无备份")
+        return
+
+    for index, item in enumerate(items, 1):
+        print(f"{index}) {item}")
 
 
 def select_backup():
@@ -1907,7 +2755,7 @@ def select_backup():
     if value == "0":
         return None
 
-    if not value.isdigit():
+    if not re.fullmatch(r"[0-9]{1,9}", value):
         fail("编号无效")
 
     index = int(value)
@@ -1934,65 +2782,16 @@ def restore_nodes():
     if path.stat().st_uid != 0:
         fail("备份文件必须属于 root")
 
-    saved = json.loads(path.read_text())
+    saved = json.loads(
+        path.read_text(encoding="utf-8")
+    )
 
     if not isinstance(saved, dict):
         fail("备份格式不正确")
 
-    for group in ["ss", "reality"]:
-        if not isinstance(saved.get(group), list):
-            fail("节点备份格式错误")
+    validate_nodes(saved)
 
     current = load_data()
-
-    ports = set()
-    ids = set()
-
-    for kind in ["ss", "reality"]:
-        for node in saved[kind]:
-            if not isinstance(node, dict):
-                fail("节点数据异常")
-
-            port = node.get("port")
-            node_id = node.get("id")
-
-            if type(port) is not int:
-                fail("节点端口类型错误")
-
-            if not (1024 <= port <= 65535 or port == 443):
-                fail("节点端口超出范围")
-
-            if port == 8443 or (kind == "ss" and port == 443):
-                fail("节点使用了保留端口")
-
-            if not isinstance(node_id, str) or not node_id:
-                fail("节点 ID 错误")
-
-            if port in ports or node_id in ids:
-                fail("备份存在重复端口或节点 ID")
-
-            ports.add(port)
-            ids.add(node_id)
-
-            if kind == "ss":
-                if node.get("method") not in METHODS:
-                    fail("不支持的加密方式")
-
-                if not isinstance(node.get("password"), str):
-                    fail("缺少节点密码")
-
-            else:
-                for field in [
-                    "uuid", "sni", "private_key",
-                    "public_key", "sid"
-                ]:
-                    if not isinstance(node.get(field), str):
-                        fail(f"缺少 REALITY 字段：{field}")
-
-                uuid.UUID(node["uuid"])
-
-                if not valid_domain(node["sni"]):
-                    fail("SNI 格式错误")
 
     if saved["reality"]:
         domain = managed_domain()
@@ -2007,59 +2806,21 @@ def restore_nodes():
     candidate["ss"] = saved["ss"]
     candidate["reality"] = saved["reality"]
 
-    render_config(candidate)
+    validate_nodes(candidate)
 
     print("即将恢复 SS 数量：", len(saved["ss"]))
     print("即将恢复 REALITY 数量：", len(saved["reality"]))
     print("当前网站配置不会被覆盖")
 
     if not ask("确认覆盖现有节点配置？"):
+        print("已取消恢复")
         return
 
     backup_config()
 
     commit_data(candidate)
 
-    clear_exports()
-
     print("节点恢复完成")
-
-
-def backup_menu():
-    while True:
-        title("备份与恢复")
-
-        print("1) 立即备份配置")
-        print("2) 查看历史备份")
-        print("3) 恢复节点配置")
-        print("4) 删除指定配置备份")
-        print("0) 返回主菜单")
-
-        choice = input("请选择: ").strip()
-
-        if choice == "0":
-            return
-
-        if choice == "1":
-            safe_action(backup_config)
-
-        elif choice == "2":
-            items = backup_list()
-
-            if not items:
-                print("暂无备份")
-
-            for item in items:
-                print(item)
-
-        elif choice == "3":
-            safe_action(restore_nodes)
-
-        elif choice == "4":
-            safe_action(delete_backup)
-
-        else:
-            print("无效选择")
 
 
 def delete_backup():
@@ -2070,6 +2831,9 @@ def delete_backup():
 
     if (directory / "website").exists():
         fail("包含网站资源的备份请手动检查后删除")
+
+    if (directory / "acme").exists():
+        fail("包含 ACME 资源的备份请手动检查后删除")
 
     if (directory / "previous.deb").exists():
         fail("包含回滚安装包，请手动检查后删除")
@@ -2088,20 +2852,6 @@ def delete_backup():
 # ==========================================================
 # sing-box 更新管理
 # ==========================================================
-
-def require_managed_sb():
-    if not SB_MARK.is_file() or SB_MARK.is_symlink():
-        fail("sing-box 未安装或不属于本项目")
-
-    if not shutil.which("sing-box"):
-        fail("未找到 sing-box 程序")
-
-    if CONFIG.is_symlink() or not CONFIG.is_file():
-        fail("sing-box 配置不存在或异常")
-
-    if SB_DIR.is_symlink():
-        fail("sing-box 配置目录异常")
-
 
 def sb_version():
     require_managed_sb()
@@ -2124,12 +2874,12 @@ def sb_versions():
     env = os.environ.copy()
     env["LC_ALL"] = "C"
 
-    result = subprocess.run(
-        ["apt-cache", "policy", "sing-box"],
+    result = run(
+        "apt-cache",
+        "policy",
+        "sing-box",
         env=env,
-        capture_output=True,
-        text=True,
-        check=True
+        capture=True
     )
 
     match = re.search(
@@ -2151,8 +2901,11 @@ def sb_versions():
 
 def newer_version(candidate, current):
     return run(
-        "dpkg", "--compare-versions",
-        candidate, "gt", current,
+        "dpkg",
+        "--compare-versions",
+        candidate,
+        "gt",
+        current,
         check=False
     ).returncode == 0
 
@@ -2173,15 +2926,24 @@ def validate_deb(path, version=None):
         fail("安装包不存在或路径异常")
 
     package = output(
-        "dpkg-deb", "-f", path, "Package"
+        "dpkg-deb",
+        "-f",
+        path,
+        "Package"
     )
 
     actual = output(
-        "dpkg-deb", "-f", path, "Version"
+        "dpkg-deb",
+        "-f",
+        path,
+        "Version"
     )
 
     arch = output(
-        "dpkg-deb", "-f", path, "Architecture"
+        "dpkg-deb",
+        "-f",
+        path,
+        "Architecture"
     )
 
     if package != "sing-box":
@@ -2198,14 +2960,11 @@ def validate_deb(path, version=None):
 
 def download_deb(version, target):
     with tempfile.TemporaryDirectory() as tmp:
-        subprocess.run(
-            [
-                "apt-get",
-                "download",
-                "sing-box=" + version
-            ],
-            cwd=tmp,
-            check=True
+        run(
+            "apt-get",
+            "download",
+            "sing-box=" + version,
+            cwd=tmp
         )
 
         files = list(Path(tmp).glob("*.deb"))
@@ -2225,10 +2984,16 @@ def check_deb_config(package):
         dir=str(BASE)
     ) as tmp:
 
-        run("dpkg-deb", "-x", package, tmp)
+        run(
+            "dpkg-deb",
+            "-x",
+            package,
+            tmp
+        )
 
         binaries = [
-            p for p in Path(tmp).rglob("sing-box")
+            p
+            for p in Path(tmp).rglob("sing-box")
             if p.is_file()
             and not p.is_symlink()
             and os.access(p, os.X_OK)
@@ -2242,7 +3007,8 @@ def check_deb_config(package):
         run(
             binaries[0],
             "check",
-            "-c", CONFIG
+            "-c",
+            CONFIG
         )
 
     print("配置兼容性检查通过")
@@ -2254,18 +3020,16 @@ def apply_sb_package(package, version, old_config, was_active):
     env = os.environ.copy()
     env["DEBIAN_FRONTEND"] = "noninteractive"
 
-    subprocess.run(
-        [
-            "apt-get",
-            "-y",
-            "--no-remove",
-            "--allow-downgrades",
-            "-o", "Dpkg::Options::=--force-confold",
-            "install",
-            str(package.resolve())
-        ],
-        env=env,
-        check=True
+    run(
+        "apt-get",
+        "-y",
+        "--no-remove",
+        "--allow-downgrades",
+        "-o",
+        "Dpkg::Options::=--force-confold",
+        "install",
+        str(package.resolve()),
+        env=env
     )
 
     restore_file(CONFIG, old_config)
@@ -2292,6 +3056,8 @@ def apply_sb_package(package, version, old_config, was_active):
 def change_sb_version(target, version):
     current = sb_version()
 
+    validate_deb(target, version)
+
     check_deb_config(target)
 
     directory = backup_config()
@@ -2302,10 +3068,11 @@ def change_sb_version(target, version):
 
     try:
         download_deb(current, previous)
-    except Exception:
+
+    except Exception as exc:
         fail(
-            "无法获取当前版本安装包。"
-            "为保证能够回滚，本次更新已取消"
+            "无法获取当前版本安装包，"
+            f"为保证能够回滚，本次更新已取消：{exc}"
         )
 
     old_config = backup_file(CONFIG)
@@ -2419,24 +3186,15 @@ def rollback_sb():
     fail("没有找到适用于当前版本的回滚安装包")
 
 
-def update_manager():
-    title("更新 SkyBox 管理脚本")
+# ==========================================================
+# 管理脚本更新及快捷命令
+# ==========================================================
 
-    print("请先从自己的 GitHub 仓库下载新版 skybox.sh")
-    print("此操作仅更新 sk 和 skybox 快捷命令")
-    print("不修改节点、网站和证书")
-
-    value = input("输入新版脚本的本机路径: ").strip()
-
-    if not value:
-        return
-
-    path = Path(value).expanduser()
-
+def validate_manager_script(path):
     if path.is_symlink() or not path.is_file():
         fail("脚本路径不存在或异常")
 
-    content = path.read_text()
+    content = path.read_text(encoding="utf-8")
 
     if "# SKYBOX-NGINX-V2" not in content:
         fail("不是 SkyBox Nginx 管理脚本")
@@ -2453,10 +3211,14 @@ def update_manager():
     if not body.rstrip().endswith("SKYBOX_PYTHON"):
         fail("脚本内容不完整")
 
-    body = body.rstrip().rsplit("\nSKYBOX_PYTHON", 1)[0]
+    body = body.rstrip().rsplit(
+        "\nSKYBOX_PYTHON",
+        1
+    )[0]
 
     try:
         compile(body, str(path), "exec")
+
     except SyntaxError as exc:
         fail(f"Python 语法错误：{exc}")
 
@@ -2469,8 +3231,67 @@ def update_manager():
     if not match:
         fail("无法识别脚本版本")
 
+    return content, match.group(1)
+
+
+def install_shortcuts():
+    if not SELF.is_file():
+        return
+
+    text = SELF.read_text(encoding="utf-8")
+
+    if "# SKYBOX-NGINX-V2" not in text:
+        return
+
+    for name in ["sk", "skybox"]:
+        target = Path("/usr/local/bin") / name
+
+        if target.is_symlink():
+            print("跳过已有符号链接：", target)
+            continue
+
+        if target.exists():
+            try:
+                old = target.read_text(encoding="utf-8")
+            except Exception:
+                print("跳过非文本快捷命令：", target)
+                continue
+
+            is_legacy = (
+                "BASE=/etc/skybox" in old
+                and "SkyBox 节点管理" in old
+            )
+
+            if (
+                "# SKYBOX-NGINX-V2" not in old
+                and not is_legacy
+            ):
+                print("跳过其他程序的快捷命令：", target)
+                continue
+
+            if old == text:
+                continue
+
+        atomic_write(target, text, 0o700)
+
+
+def update_manager():
+    title("更新 SkyBox 管理脚本")
+
+    print("此操作仅更新 sk 和 skybox 快捷命令")
+    print("不修改节点、网站和证书")
+
+    value = input("输入新版脚本的本机路径: ").strip()
+
+    if not value:
+        return
+
+    path = Path(value).expanduser()
+
+    content, new_version = validate_manager_script(path)
+
     print("当前版本：", VERSION)
-    print("文件版本：", match.group(1))
+    print("文件版本：", new_version)
     print("请确认文件来源可信，语法检查不代表安全审计")
 
     if not ask("确认更新管理脚本？"):
@@ -2501,6 +3322,7 @@ def update_manager():
     except BaseException:
         for target in targets:
             restore_file(target, old[target])
+
         raise
 
     print("管理脚本已更新，请重新运行 sk")
@@ -2508,91 +3330,9 @@ def update_manager():
     sys.exit(0)
 
 
-def update_menu():
-    while True:
-        title("更新管理")
-
-        print("1) 检查 sing-box 版本")
-        print("2) 更新 sing-box 至稳定版")
-        print("3) 更新 SkyVault Drive 网站")
-        print("4) 更新 SkyBox 管理脚本")
-        print("5) 回退 sing-box 至上一版本")
-        print("0) 返回主菜单")
-
-        choice = input("请选择: ").strip()
-
-        if choice == "0":
-            return
-
-        actions = {
-            "1": check_sb_update,
-            "2": update_sb,
-            "3": update_managed_site,
-            "4": update_manager,
-            "5": rollback_sb
-        }
-
-        if choice in actions:
-            safe_action(actions[choice])
-        else:
-            print("无效选择")
-
-
 # ==========================================================
-# 快捷命令
+# 删除与卸载
 # ==========================================================
-
-
-def install_shortcuts():
-    if not SELF.is_file():
-        return
-
-    text = SELF.read_text()
-
-    if "# SKYBOX-NGINX-V2" not in text:
-        return
-
-    for name in ["sk", "skybox"]:
-        target = Path("/usr/local/bin") / name
-
-        if target.is_symlink():
-            print("跳过已有符号链接：", target)
-            continue
-
-        if target.exists():
-            try:
-                old = target.read_text()
-            except Exception:
-                print("跳过非文本快捷命令：", target)
-                continue
-
-            is_legacy = (
-                "BASE=/etc/skybox" in old
-                and "SkyBox 节点管理" in old
-            )
-
-            if "# SKYBOX-NGINX-V2" not in old and not is_legacy:
-                print("跳过其他程序的快捷命令：", target)
-                continue
-
-            if old == text:
-                continue
-
-        atomic_write(target, text, 0o700)
-
-
-# ==========================================================
-# 卸载
-# ==========================================================
-
-
-def clear_exports():
-    for path in [
-        BASE / "mihomo-nodes.json",
-        BASE / "sing-box-nodes.json"
-    ]:
-        remove_file(path)
-
 
 def confirm_delete(message):
     print()
@@ -2610,15 +3350,30 @@ def delete_nodes(kind=None):
 
     if kind == "ss":
         count = len(data["ss"])
-        message = f"删除全部 {count} 个 SS 节点，保留 REALITY 和网站"
+
+        message = (
+            f"删除全部 {count} 个 SS 节点，"
+            "保留 REALITY 和网站"
+        )
 
     elif kind == "reality":
         count = len(data["reality"])
-        message = f"删除全部 {count} 个 REALITY 节点，保留 SS 和网站"
+
+        message = (
+            f"删除全部 {count} 个 REALITY 节点，"
+            "保留 SS 和网站"
+        )
+
+    elif kind is None:
+        count = len(data["ss"]) + len(data["reality"])
+
+        message = (
+            f"删除全部 {count} 个节点，"
+            "保留网站和 sing-box"
+        )
 
     else:
-        count = len(data["ss"]) + len(data["reality"])
-        message = f"删除全部 {count} 个节点，保留网站和 sing-box"
+        fail("节点类型不正确")
 
     if count == 0:
         print("没有需要删除的节点")
@@ -2626,20 +3381,23 @@ def delete_nodes(kind=None):
 
     require_managed_sb()
 
+    if json.loads(CONFIG.read_text()) != render_config(data):
+        fail("sing-box 配置与数据库不一致，拒绝覆盖")
+
     if not confirm_delete(message):
         return
 
     backup_config()
 
+    candidate = copy.deepcopy(data)
+
     if kind is None:
-        data["ss"] = []
-        data["reality"] = []
+        candidate["ss"] = []
+        candidate["reality"] = []
     else:
-        data[kind] = []
+        candidate[kind] = []
 
-    commit_data(data)
-
-    clear_exports()
+    commit_data(candidate)
 
     print("指定范围的节点已删除")
 
@@ -2727,8 +3485,9 @@ def website_preflight(domain):
         ):
             fail("证书钩子不属于当前网站")
 
-    renewal = Path("/etc/letsencrypt/renewal") / (
-        domain + ".conf"
+    renewal = (
+        Path("/etc/letsencrypt/renewal")
+        / (domain + ".conf")
     )
 
     if renewal.exists():
@@ -2814,14 +3573,17 @@ def remove_managed_website(domain):
         ]:
             if source.exists():
                 destination = directory / name
+
                 os.rename(source, destination)
 
                 moved.append((source, destination))
 
         if (LE / domain).exists():
             run(
-                "certbot", "delete",
-                "--cert-name", domain,
+                "certbot",
+                "delete",
+                "--cert-name",
+                domain,
                 "--non-interactive"
             )
 
@@ -2836,7 +3598,9 @@ def remove_managed_website(domain):
 
             if active("nginx"):
                 run(
-                    "systemctl", "reload", "nginx",
+                    "systemctl",
+                    "reload",
+                    "nginx",
                     check=False
                 )
         else:
@@ -2858,9 +3622,7 @@ def remove_managed_website(domain):
     print("未卸载 Nginx 和 Certbot")
 
 
-def uninstall_sb(confirmed=False):
-    data = load_data()
-
+def check_sb_uninstall(data):
     require_managed_sb()
 
     expected = render_config(data)
@@ -2871,6 +3633,12 @@ def uninstall_sb(confirmed=False):
     for item in SB_DIR.glob("*.json"):
         if item != CONFIG:
             fail("检测到额外 sing-box 配置，拒绝卸载")
+
+
+def uninstall_sb(confirmed=False):
+    data = load_data()
+
+    check_sb_uninstall(data)
 
     if not confirmed:
         print("SS 节点：", len(data["ss"]))
@@ -2885,7 +3653,8 @@ def uninstall_sb(confirmed=False):
 
     run(
         "systemctl",
-        "disable", "--now",
+        "disable",
+        "--now",
         "sing-box"
     )
 
@@ -2926,11 +3695,13 @@ def full_uninstall():
     ):
         fail("网站管理状态不一致，请手动检查")
 
-    if (data["ss"] or data["reality"]) and not SB_MARK.exists():
+    if (
+        data["ss"] or data["reality"]
+    ) and not SB_MARK.exists():
         fail("节点数据库与安装标记不一致")
 
     if SB_MARK.exists():
-        require_managed_sb()
+        check_sb_uninstall(data)
 
     print("即将删除：")
     print(f"  SS 节点：{len(data['ss'])} 个")
@@ -3005,56 +3776,9 @@ def full_uninstall():
     sys.exit(0)
 
 
-def delete_menu():
-    while True:
-        data = load_data()
-
-        title("删除与卸载管理")
-
-        print("SS 节点：", len(data["ss"]))
-        print("REALITY 节点：", len(data["reality"]))
-        print("网站：", domain_of(data) or "未部署")
-
-        print("-" * 48)
-
-        print("1) 删除指定 Shadowsocks 节点")
-        print("2) 删除指定 VLESS-REALITY 节点")
-        print("3) 删除全部 Shadowsocks 节点")
-        print("4) 删除全部 VLESS-REALITY 节点")
-        print("5) 删除全部节点（保留网站和 sing-box）")
-        print("6) 移除网站代码（保留证书和 Nginx）")
-        print("7) 删除网站及证书（保留 SS 节点）")
-        print("8) 卸载 sing-box 及全部节点（保留网站）")
-        print("9) 完整卸载 SkyBox 项目")
-        print("0) 返回主菜单")
-
-        choice = input("请选择: ").strip()
-
-        if choice == "0":
-            return
-
-        actions = {
-            "1": lambda: modify_node("ss", "delete"),
-            "2": lambda: modify_node("reality", "delete"),
-            "3": lambda: delete_nodes("ss"),
-            "4": lambda: delete_nodes("reality"),
-            "5": delete_nodes,
-            "6": remove_site_code,
-            "7": remove_website,
-            "8": uninstall_sb,
-            "9": full_uninstall
-        }
-
-        if choice in actions:
-            safe_action(actions[choice])
-        else:
-            print("无效选择")
-
-
 # ==========================================================
-# 菜单
+# 安全执行
 # ==========================================================
-
 
 def safe_action(function, *args):
     try:
@@ -3063,22 +3787,42 @@ def safe_action(function, *args):
     except KeyboardInterrupt:
         print("\n操作已取消")
 
+    except EOFError:
+        raise
+
     except (
         SkyError,
         OSError,
         ValueError,
+        TypeError,
         subprocess.SubprocessError,
-        KeyError
+        KeyError,
+        IndexError
     ) as exc:
         print()
+        print("-" * 48)
         print("操作失败：", exc)
+        print("-" * 48)
 
+
+# ==========================================================
+# Shadowsocks / REALITY 节点管理菜单
+# ==========================================================
 
 def node_menu(kind):
-    name = "Shadowsocks" if kind == "ss" else "VLESS-REALITY"
+    name = (
+        "Shadowsocks"
+        if kind == "ss"
+        else "VLESS-REALITY"
+    )
 
     while True:
+        data = load_data()
+
         title(f"{name} 节点管理")
+
+        print("当前节点数量：", len(data[kind]))
+        print("-" * 48)
 
         print("1) 新增节点")
         print("2) 查看已安装节点")
@@ -3086,7 +3830,9 @@ def node_menu(kind):
 
         if kind == "ss":
             print("4) 修改加密方式")
-            print("5) 重新生成密码")
+            print("5) 重新生成随机密码")
+            print("6) 自定义修改密码")
+
         else:
             print("4) 修改 SNI")
             print("5) 重新生成 UUID")
@@ -3097,30 +3843,40 @@ def node_menu(kind):
         print(f"9) 删除指定 {name} 节点")
         print("0) 返回主菜单")
 
+        print("-" * 48)
+
         choice = input("请选择: ").strip()
 
         if choice == "0":
             return
 
         if choice == "1":
-            safe_action(new_ss if kind == "ss" else new_reality)
+            safe_action(
+                new_ss if kind == "ss"
+                else new_reality
+            )
             continue
 
         if choice == "2":
             safe_action(list_nodes, kind)
             continue
 
+        if choice == "9":
+            safe_action(delete_one_node, kind)
+            continue
+
         actions = {
             "3": "port",
-            "8": "show",
-            "9": "delete"
+            "8": "show"
         }
 
         if kind == "ss":
             actions.update({
                 "4": "cipher",
-                "5": "password"
+                "5": "password",
+                "6": "custom_password"
             })
+
         else:
             actions.update({
                 "4": "sni",
@@ -3135,25 +3891,14 @@ def node_menu(kind):
                 kind,
                 actions[choice]
             )
+
         else:
-            print("无效选择")
+            print("无效选择，请重新输入")
 
 
-def update_managed_site():
-    domain = managed_domain()
-
-    site_update()
-
-    check_https(domain)
-
-
-def reload_managed_nginx():
-    domain = managed_domain()
-
-    reload_nginx()
-
-    check_https(domain)
-
+# ==========================================================
+# 网站管理菜单
+# ==========================================================
 
 def website_menu():
     while True:
@@ -3180,7 +3925,9 @@ def website_menu():
 
         print(
             "自动续签：",
-            "运行中" if active("certbot.timer") else "未运行"
+            "运行中"
+            if active("certbot.timer")
+            else "未运行"
         )
 
         print("-" * 48)
@@ -3195,6 +3942,8 @@ def website_menu():
         print("8) 重新加载 Nginx")
         print("9) 删除网站及证书（保留 SS 节点）")
         print("0) 返回主菜单")
+
+        print("-" * 48)
 
         choice = input("请选择: ").strip()
 
@@ -3219,6 +3968,147 @@ def website_menu():
             print("无效选择")
 
 
+# ==========================================================
+# 更新管理菜单
+# ==========================================================
+
+def update_menu():
+    while True:
+        title("更新管理")
+
+        print("当前 SkyBox 版本：", VERSION)
+        print("-" * 48)
+
+        print("1) 检查 sing-box 版本")
+        print("2) 更新 sing-box 至稳定版")
+        print("3) 更新 SkyVault Drive 网站")
+        print("4) 更新 SkyBox 管理脚本")
+        print("5) 回退 sing-box 至上一版本")
+        print("0) 返回主菜单")
+
+        print("-" * 48)
+
+        choice = input("请选择: ").strip()
+
+        if choice == "0":
+            return
+
+        actions = {
+            "1": check_sb_update,
+            "2": update_sb,
+            "3": update_managed_site,
+            "4": update_manager,
+            "5": rollback_sb
+        }
+
+        if choice in actions:
+            safe_action(actions[choice])
+        else:
+            print("无效选择")
+
+
+# ==========================================================
+# 备份与恢复菜单
+# ==========================================================
+
+def backup_menu():
+    while True:
+        title("备份与恢复")
+
+        print("1) 立即备份配置")
+        print("2) 查看历史备份")
+        print("3) 恢复节点配置")
+        print("4) 删除指定配置备份")
+        print("0) 返回主菜单")
+
+        print("-" * 48)
+
+        choice = input("请选择: ").strip()
+
+        if choice == "0":
+            return
+
+        actions = {
+            "1": backup_config,
+            "2": show_backup_list,
+            "3": restore_nodes,
+            "4": delete_backup
+        }
+
+        if choice in actions:
+            safe_action(actions[choice])
+        else:
+            print("无效选择")
+
+
+# ==========================================================
+# 删除与卸载菜单
+# ==========================================================
+
+def delete_menu():
+    while True:
+        data = load_data()
+
+        title("删除与卸载管理")
+
+        print("SS 节点：", len(data["ss"]))
+        print("REALITY 节点：", len(data["reality"]))
+        print("网站：", domain_of(data) or "未部署")
+
+        print("-" * 48)
+
+        print("1) 删除指定 Shadowsocks 节点")
+        print("2) 删除指定 VLESS-REALITY 节点")
+        print("3) 删除全部 Shadowsocks 节点")
+        print("4) 删除全部 VLESS-REALITY 节点")
+        print("5) 删除全部节点（保留网站和 sing-box）")
+        print("6) 移除网站代码（保留证书和 Nginx）")
+        print("7) 删除网站及证书（保留 SS 节点）")
+        print("8) 卸载 sing-box 及全部节点（保留网站）")
+        print("9) 完整卸载 SkyBox 项目")
+        print("0) 返回主菜单")
+
+        print("-" * 48)
+
+        choice = input("请选择: ").strip()
+
+        if choice == "0":
+            return
+
+        if choice == "1":
+            safe_action(delete_one_node, "ss")
+            continue
+
+        if choice == "2":
+            safe_action(delete_one_node, "reality")
+            continue
+
+        if choice == "3":
+            safe_action(delete_nodes, "ss")
+            continue
+
+        if choice == "4":
+            safe_action(delete_nodes, "reality")
+            continue
+
+        actions = {
+            "5": delete_nodes,
+            "6": remove_site_code,
+            "7": remove_website,
+            "8": uninstall_sb,
+            "9": full_uninstall
+        }
+
+        if choice in actions:
+            safe_action(actions[choice])
+        else:
+            print("无效选择")
+
+
+# ==========================================================
+# 主菜单
+# ==========================================================
+
 def main():
     ensure_tools()
 
@@ -3241,10 +4131,15 @@ def main():
             domain_of(data) or "未部署"
         )
 
-        print(
-            "sing-box：",
-            "已安装" if SB_MARK.exists() else "未安装"
-        )
+        if SB_MARK.exists():
+            print(
+                "sing-box：",
+                "运行中"
+                if active("sing-box")
+                else "已安装，未运行"
+            )
+        else:
+            print("sing-box：未安装")
 
         print("-" * 48)
 
@@ -3299,14 +4194,16 @@ def main():
             safe_action(delete_menu)
 
         else:
-            print("无效选择")
+            print("无效选择，请重新输入")
 
 
 if __name__ == "__main__":
     try:
         main()
+
     except (KeyboardInterrupt, EOFError):
         print("\n已退出")
+
     except Exception as exc:
         print("程序启动失败：", exc)
         sys.exit(1)
