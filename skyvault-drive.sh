@@ -52,19 +52,56 @@ check_dns(){
   echo "VPS IPv4: ${ip:-未知}；域名 IPv4: ${resolved:-未知}"
   [[ -n "$ip" ]] && grep -Fxq "$ip" <<< "$resolved"
 }
+choose_ss(){
+  local mode input choice candidate attempts=0
+  echo 'SS 端口：1) 随机 10000-60000（默认）  2) 手动输入  3) 固定 8388'
+  read -r -p '请选择 [1]: ' mode
+  mode="${mode:-1}"
+  case "$mode" in
+    1) while (( attempts < 200 )); do
+         candidate="$(shuf -i 10000-60000 -n 1)"
+         if ! port_busy "$candidate" && ! ss -H -lun "sport = :$candidate" | grep -q .; then SS_PORT="$candidate"; break; fi
+         ((attempts+=1))
+       done
+       [[ -n "${SS_PORT:-}" ]] || { echo '没有找到可用端口'; return 1; } ;;
+    2) read -r -p '输入端口 (1024-65535): ' input
+       [[ "$input" =~ ^[0-9]{4,5}$ ]] && (( 10#$input >= 1024 && 10#$input <= 65535 )) || { echo '端口不合法'; return 1; }
+       SS_PORT="$((10#$input))" ;;
+    3) SS_PORT=8388 ;;
+    *) echo '无效选择'; return 1 ;;
+  esac
+  [[ "$SS_PORT" != 443 && "$SS_PORT" != 8443 ]] || { echo '端口被 REALITY 或 Caddy 保留'; return 1; }
+  if port_busy "$SS_PORT" || ss -H -lun "sport = :$SS_PORT" | grep -q .; then echo 'TCP 或 UDP 端口已占用'; return 1; fi
+  echo 'SS 加密：1) 2022-blake3-aes-128-gcm（默认） 2) 2022-blake3-aes-256-gcm'
+  echo '         3) aes-128-gcm 4) aes-256-gcm 5) chacha20-ietf-poly1305'
+  read -r -p '请选择 [1]: ' choice
+  case "${choice:-1}" in
+    1) SS_METHOD='2022-blake3-aes-128-gcm'; SS_KEY="$(sing-box generate rand --base64 16)" ;;
+    2) SS_METHOD='2022-blake3-aes-256-gcm'; SS_KEY="$(sing-box generate rand --base64 32)" ;;
+    3) SS_METHOD='aes-128-gcm'; SS_KEY="$(openssl rand -hex 24)" ;;
+    4) SS_METHOD='aes-256-gcm'; SS_KEY="$(openssl rand -hex 24)" ;;
+    5) SS_METHOD='chacha20-ietf-poly1305'; SS_KEY="$(openssl rand -hex 24)" ;;
+    *) echo '无效加密方式'; return 1 ;;
+  esac
+  echo "SS 将使用端口 $SS_PORT，加密方式 $SS_METHOD"
+}
 setup(){
   if [[ -f "$STATE" || -f "$SB_CONFIG" ]]; then echo '发现已有配置。为避免覆盖，拒绝重复初始化。'; return; fi
-  echo '需要域名灰云解析至本机；云防火墙放行 TCP 80/443 和 TCP+UDP 8388。'
+  echo '需要域名灰云解析至本机；云防火墙放行 TCP 80/443 和稍后选择的 SS TCP/UDP 端口。'
   local domain
   read -r -p '请输入节点域名（如 drive.example.com）: ' domain
   valid_domain "$domain" || { echo '域名格式不正确'; return; }
-  if port_busy 80 || port_busy 443 || port_busy 8388 || port_busy 8443; then
-    echo '80、443、8388 或 8443 端口已被占用，停止以保护现有服务。'; return
+  if dpkg-query -W -f='${db:Status-Abbrev}' caddy 2>/dev/null | grep -q "^ii" || command -v sing-box >/dev/null 2>&1 || dpkg-query -W -f='${db:Status-Abbrev}' certbot 2>/dev/null | grep -q "^ii"; then
+    echo "发现已有 Caddy、Certbot 或 sing-box；为保证完全卸载不影响其他项目，拒绝接管已有软件。"; return
+  fi
+  if port_busy 80 || port_busy 443 || port_busy 8443; then
+    echo '80、443 或 8443 端口已被占用，停止以保护现有服务。'; return
   fi
   [[ ! -s "$CADDYFILE" ]] || { echo '检测到现有 Caddyfile，拒绝覆盖。'; return; }
   if ! check_dns "$domain"; then echo '域名解析不匹配。请在 Cloudflare 设置 DNS only，并等待生效。'; return; fi
   ask_yes '确认安装并配置服务？' || return
   install_deps
+  touch "$BASE/installed-by-skybox"
   if ! check_dns "$domain"; then echo '安装依赖后 DNS 检查仍未通过'; return 1; fi
   site_update
   install_singbox
@@ -97,18 +134,18 @@ install -m 640 -o root -g caddy /etc/letsencrypt/live/$domain/privkey.pem $BASE/
 systemctl reload caddy
 EOF
   chmod 755 /etc/letsencrypt/renewal-hooks/deploy/skyvault-caddy-reload.sh
-  local uuid keys priv pub sid sskey
+  local uuid keys priv pub sid
   uuid="$(sing-box generate uuid)"
   keys="$(sing-box generate reality-keypair)"
   priv="$(awk '/PrivateKey:/{print $2}' <<< "$keys")"
   pub="$(awk '/PublicKey:/{print $2}' <<< "$keys")"
   sid="$(openssl rand -hex 8)"
-  sskey="$(sing-box generate rand --base64 32)"
-  [[ -n "$uuid" && -n "$priv" && -n "$pub" && -n "$sid" && -n "$sskey" ]] || { echo '密钥生成失败'; return 1; }
-  jq -n --arg domain "$domain" --arg uuid "$uuid" --arg priv "$priv" --arg sid "$sid" --arg sskey "$sskey" '{log:{level:"warn"},inbounds:[{type:"vless",tag:"vless-reality",listen:"0.0.0.0",listen_port:443,users:[{uuid:$uuid,flow:"xtls-rprx-vision"}],tls:{enabled:true,server_name:$domain,reality:{enabled:true,handshake:{server:"127.0.0.1",server_port:8443},private_key:$priv,short_id:[$sid]}}},{type:"shadowsocks",tag:"ss",listen:"0.0.0.0",listen_port:8388,method:"2022-blake3-aes-256-gcm",password:$sskey}],outbounds:[{type:"direct",tag:"direct"}]}' > "$SB_CONFIG"
+  choose_ss || return 1
+  [[ -n "$uuid" && -n "$priv" && -n "$pub" && -n "$sid" && -n "$SS_KEY" ]] || { echo '密钥生成失败'; return 1; }
+  jq -n --arg domain "$domain" --arg uuid "$uuid" --arg priv "$priv" --arg sid "$sid" --arg sskey "$SS_KEY" --arg method "$SS_METHOD" --argjson ssport "$SS_PORT" '{log:{level:"warn"},inbounds:[{type:"vless",tag:"vless-reality",listen:"0.0.0.0",listen_port:443,users:[{uuid:$uuid,flow:"xtls-rprx-vision"}],tls:{enabled:true,server_name:$domain,reality:{enabled:true,handshake:{server:"127.0.0.1",server_port:8443},private_key:$priv,short_id:[$sid]}}},{type:"shadowsocks",tag:"ss",listen:"0.0.0.0",listen_port:$ssport,method:$method,password:$sskey}],outbounds:[{type:"direct",tag:"direct"}]}' > "$SB_CONFIG"
   chmod 600 "$SB_CONFIG"
   sing-box check -c "$SB_CONFIG"
-  printf 'DOMAIN=%q\nUUID=%q\nPUBLIC_KEY=%q\nSHORT_ID=%q\nSS_KEY=%q\n' "$domain" "$uuid" "$pub" "$sid" "$sskey" > "$STATE"
+  printf 'DOMAIN=%q\nUUID=%q\nPUBLIC_KEY=%q\nSHORT_ID=%q\nSS_KEY=%q\nSS_METHOD=%q\nSS_PORT=%q\n' "$domain" "$uuid" "$pub" "$sid" "$SS_KEY" "$SS_METHOD" "$SS_PORT" > "$STATE"
   chmod 600 "$STATE"
   systemctl enable --now caddy
   systemctl restart caddy
@@ -127,7 +164,7 @@ show_links(){
   local host vless ss
   host="$DOMAIN"
   vless="vless://${UUID}@${host}:443?encryption=none&security=reality&sni=${DOMAIN}&fp=chrome&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&type=tcp&flow=xtls-rprx-vision#SkyVault-Reality"
-  ss="ss://$(printf '2022-blake3-aes-256-gcm:%s' "$SS_KEY" | base64 -w0)@${host}:8388#SkyVault-SS"
+  ss="ss://$(printf '%s:%s' "${SS_METHOD:-2022-blake3-aes-256-gcm}" "$SS_KEY" | base64 -w0)@${host}:${SS_PORT:-8388}#SkyVault-SS"
   echo; echo 'VLESS-REALITY 分享链接：'; echo "$vless"
   echo; echo 'Shadowsocks 分享链接：'; echo "$ss"
   echo; echo '注意：链接包含访问凭据，请勿公开。'
@@ -135,21 +172,41 @@ show_links(){
 status(){
   echo '服务状态：'
   for svc in caddy sing-box certbot.timer; do printf '%s: ' "$svc"; systemctl is-active "$svc" || true; done
+  [[ ! -f "$STATE" ]] || { source "$STATE"; echo "SS 端口：${SS_PORT:-8388}；加密：${SS_METHOD:-2022-blake3-aes-256-gcm}"; }
   echo '端口：'; ss -ltnup | grep -E '(:80 |:443 |:8388 |:8443 )' || true
   [[ ! -f "$STATE" ]] || { source "$STATE"; echo "域名：$DOMAIN"; echo "证书到期："; openssl x509 -in "/etc/letsencrypt/live/$DOMAIN/fullchain.pem" -noout -enddate || true; }
 }
 logs(){ journalctl -u sing-box -u caddy --no-pager -n 60; }
 remove_all(){
-  echo '只删除本脚本配置的站点和节点，不自动卸载系统 Caddy、sing-box 或清空其他证书。'
-  [[ -f "$STATE" ]] || { echo '没有找到本脚本的安装记录，拒绝删除。'; return; }
-  ask_yes '确认停止服务并删除本脚本配置？' || return
-  source "$STATE"
-  systemctl stop sing-box caddy || true
-  rm -f "$SB_CONFIG" "$CADDYFILE" /etc/letsencrypt/renewal-hooks/deploy/skyvault-caddy-reload.sh
-  rm -rf "$SITE_DIR" "$BASE/tls"
-  rm -f "$STATE"
-  echo "已删除网站及服务配置。证书仍保留在 /etc/letsencrypt，可自行用 certbot delete --cert-name $DOMAIN 删除。"
+  echo '警告：完全卸载 SkyBox，包括网站、节点、证书、软件和快捷命令。不可恢复。'
+  [[ -f "$BASE/installed-by-skybox" ]] || {
+    echo '缺少本脚本安装标记，为避免误删其他服务，拒绝完全卸载。'; return;
+  }
+  ask_yes '确认完全卸载？' || return
+  local confirm domain=''
+  read -r -p '请输入 DELETE 再次确认：' confirm
+  [[ "$confirm" == DELETE ]] || { echo '已取消'; return; }
+  if [[ -f "$STATE" ]]; then source "$STATE"; domain="${DOMAIN:-}"; fi
+  systemctl disable --now sing-box caddy 2>/dev/null || true
+  if [[ -n "$domain" ]]; then
+    certbot delete --cert-name "$domain" --non-interactive || echo '证书删除失败，请检查 certbot 日志'
+  fi
+  rm -f /etc/letsencrypt/renewal-hooks/deploy/skyvault-caddy-reload.sh
+  apt-get purge -y sing-box caddy certbot || echo '部分软件卸载失败，请查看上方错误'
+  rm -rf -- "$SITE_DIR" "$BASE" /etc/sing-box /etc/caddy
+  rm -f /usr/local/bin/sk /usr/local/bin/skyvault-drive /usr/local/bin/skyvault-update
+  rm -f /etc/apt/sources.list.d/sing-box.list /etc/apt/sources.list.d/sagernet.list
+  rm -f /etc/apt/sources.list.d/caddy-stable.list /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+  systemctl daemon-reload
+  echo 'SkyBox 清理完成。以下检查应显示无配置/无服务：'
+  for path in "$SITE_DIR" "$BASE" /etc/sing-box/config.json /etc/caddy/Caddyfile /usr/local/bin/sk; do
+    [[ -e "$path" ]] && echo "仍存在：$path" || echo "已删除：$path"
+  done
+  for svc in sing-box caddy; do systemctl is-active "$svc" 2>/dev/null || true; done
+  echo '说明：共享系统依赖、系统日志、APT 缓存不会强制清空，避免破坏 VPS。'
+  exit 0
 }
+
 while true; do
   echo; echo '===== SkyVault Drive + sing-box ====='
   echo '1) 首次安装网站 + HTTPS + VLESS-REALITY + SS'
@@ -158,7 +215,7 @@ while true; do
   echo '4) 查看服务状态'
   echo '5) 查看日志'
   echo '6) 重启 Caddy 和 sing-box'
-  echo '7) 删除本脚本配置（保留证书和软件包）'
+  echo '7) 完全卸载（网站 + 节点 + 证书 + 软件）'
   echo '0) 退出'
   read -r -p '请选择: ' choice || exit 0
   case "$choice" in
